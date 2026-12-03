@@ -1,0 +1,14 @@
+gantt
+  dateFormat  YYYY-MM-DD
+  title Dual-write migration (illustrative)
+  section Writers
+  Existing 6h Cassandra DS jobs        :active, w1, 2027-01-01, 240d
+  New daily S3 job                     :w2, 2027-01-01, 365d
+  section Validation
+  Offline file validator (Spark)       :fv, 2027-01-08, 30d
+  Shadow queries (sampled, compare)    :sq, 2027-01-20, 45d
+  section Routing
+  S3 serves days >= cutover-from       :r1, 2027-03-06, 300d
+  Cassandra DS serves days < cutover-from (ages out) :r2, 2027-03-06, 183d
+  section Decommission
+  Stop Cassandra DS job + cluster      :milestone, 2027-09-05, 0d

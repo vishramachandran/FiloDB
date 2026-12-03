@@ -1,0 +1,26 @@
+classDiagram
+  class DownsampledShardBase {
+    <<abstract>>
+    #schemas, shardNum, downsampleConfig, stats
+    #isReadyForQuery
+    +chooseDownsampleResolution(chunkMethod)
+    +enforceLimits(estimates, qContext)
+    +makePagedPartition(raw, schemaId, res, colIds)
+    +statsGroup(filters)
+    +recoverIndex()* Future
+    +lookupPartitionsAsync(...)* Task~PartLookupResult~
+    +scanPartitions(lookup, colIds, qs)* Observable~ReadablePartition~
+  }
+  class CassandraDownsampledTimeSeriesShard {
+    -PartKeyLuceneIndex
+    -ColumnStore (Cassandra)
+  }
+  class ObjectStoreDownsampledTimeSeriesShard {
+    -ObjectStorePartKeyIndex
+    -ObjectStoreColumnStore
+    +metadata APIs → empty (v1)
+  }
+  DownsampledShardBase <|-- CassandraDownsampledTimeSeriesShard
+  DownsampledShardBase <|-- ObjectStoreDownsampledTimeSeriesShard
+  class DownsampledTimeSeriesStore { +shardFactory }
+  DownsampledTimeSeriesStore o-- DownsampledShardBase

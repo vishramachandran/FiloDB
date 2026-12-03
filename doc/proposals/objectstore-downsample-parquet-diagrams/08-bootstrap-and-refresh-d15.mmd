@@ -1,0 +1,16 @@
+sequenceDiagram
+  participant Pod as DS pod (any shards)
+  participant Disk as Local disk cache (PVC)
+  participant S3
+  Pod->>Disk: load cached CURRENT / manifests / tail packs
+  loop each day in retention, newest first
+    Pod->>S3: GET day=D/_manifest/CURRENT (if missing/stale)
+    Pod->>S3: GET G/manifest.pb.zst
+    Pod->>S3: GET G/tails.bin
+    Pod->>Disk: store
+  end
+  Note over Pod: ready once all days' manifests are present;<br/>a query on a day whose tail pack is missing fetches it on demand
+  loop every 10m
+    Pod->>S3: GET CURRENT for the last 3 days
+    Pod->>S3: on change: GET manifest + tail pack, swap day atomically
+  end
