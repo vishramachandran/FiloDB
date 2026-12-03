@@ -1,0 +1,1437 @@
+# Proposal: Object Store (S3 / Parquet) Backed Downsample Store
+
+- Status: Draft v3.2 (incorporates review rounds 1–5; all pending decisions resolved)
+- Date: 2026-12-03
+- Scope: downsampled data only. Raw data in the object store, cross-DC repair and metadata queries are
+  later iterations (§21).
+
+## Table of Contents
+
+0. [Changes Since v2](#0-changes-since-v2)
+1. [Summary](#1-summary)
+2. [Goals, Non-Goals, Guardrails](#2-goals-non-goals-guardrails)
+3. [Decision Log](#3-decision-log)
+4. [Background: Today's Downsample Path](#4-background-todays-downsample-path)
+5. [Background: Cortex Parquet Design](#5-background-cortex-parquet-design)
+6. [Deviations From Cortex](#6-deviations-from-cortex)
+7. [Query Sharding: Hash Buckets, Decoupled From Ingestion Shards](#7-query-sharding-hash-buckets-decoupled-from-ingestion-shards)
+8. [Storage Layout](#8-storage-layout)
+9. [File Formats](#9-file-formats)
+10. [Writer: Daily Spark Job](#10-writer-daily-spark-job)
+11. [Reader: ObjectStorePartKeyIndex](#11-reader-objectstorepartkeyindex)
+12. [Reader: ObjectStoreColumnStore](#12-reader-objectstorecolumnstore)
+13. [ObjectStoreDownsampledTimeSeriesShard and Code Sharing](#13-objectstoredownsampledtimeseriesshard-and-code-sharing)
+14. [Query Guardrails and Fail-Fast](#14-query-guardrails-and-fail-fast)
+15. [Long-Range Queries](#15-long-range-queries)
+16. [Migration: Dual-Write Validation](#16-migration-dual-write-validation)
+17. [Caching](#17-caching)
+18. [Capacity Model and Comparison With Cortex](#18-capacity-model-and-comparison-with-cortex)
+19. [Configuration](#19-configuration)
+20. [Implementation Plan and Testing](#20-implementation-plan-and-testing)
+21. [Opens, Pending Decisions, Deferred Work](#21-opens-pending-decisions-deferred-work)
+22. [Appendix A: Cortex Reference Facts](#appendix-a-cortex-reference-facts)
+23. [Appendix B: FiloDB Reference Facts](#appendix-b-filodb-reference-facts)
+
+---
+
+## 0. Changes Since v2
+
+### v3.2 (review round 5)
+
+- **Window default reverted from 4 to 3** (8h windows: 00–08, 08–16, 16–24 UTC). D22 updated; GET
+  counts in §18 recomputed (a full-day read touches 3 column chunks).
+
+### v3.1 (review round 4: pending decisions resolved)
+
+| Decision | Resolution | Doc impact |
+|---|---|---|
+| PD-1 | N = 32 query shards, B = 8 bucket bits | §7.6, §19 |
+| PD-2 | Overflow column is a Parquet `MAP<string,string>` | §9.1 |
+| PD-3 | **All FiloDB chunk columns in one Parquet column** (combined cell) per window | §9.2. Per-column cells are dropped from v1. |
+| PD-4 | Uncompressed by default; zstd as an option | §9.2, §19 |
+| PD-5 | 4 windows per day (6h each), aligned with Cortex's 4 data columns. **Reverted to 3 (8h) in v3.2.** | §9.3, §18 |
+| PD-6 | Fan out to all shards by default; smaller fan-out only through per-tenant overrides | §7.4, §19 |
+
+### v3 (review round 3)
+
+| Area | v2 | v3 |
+|---|---|---|
+| Sharding | Object-store shard == raw ingestion shard (256). Files per ingestion shard. | **Query shards decoupled from ingestion shards.** The downsample cluster has its own shard count N (default 32), and work is divided by **hash bucket ranges**. No shard number is stored in the data (§7). |
+| Hash columns | `s_part_hash` | **`s_part_hash`** (target-schema-aware `partitionKeyHash`), **`s_shard_key_hash`**, and **`s_bucket`** (derived from `s_part_hash`, stored for fast range lookup) (§9.1) |
+| Sort key | `(ws, ns, metric, shard, …)` | **`(ws, ns, metric, bucket, canonicalLabels)`**. Each query shard's rows form one contiguous range inside every metric run (§7.2). |
+| File granularity | Per (day, ingestion shard, ws, ns), packed per ws | **Per (day, ws, ns)**, packed per ws only for small namespaces. About 250× fewer objects (§8, §18). |
+| Manifests / tail packs | Per (day, shard) | **Per day** (one per cell), with a section per ws (§8.3) |
+| Fan-out | Every query goes to all shards | **Per-tenant DS spread**: a query uses 2^s leaves, each covering a contiguous bucket range. `shardKeyHash` picks the executing pod (§7.4). |
+| Target schema | Implicit | Single-leaf routing through the bucket; the target schema is **recorded per (ws, ns, day)**; a target-schema change inside a query's range is handled by a time split plus stitch (§7.5) |
+| Chunk cells | One column per (value column × window) | **Combined cell** per window (one GET per window); decided in v3.1 (D20) |
+| PD-1 (shard-group / multi-shard leaf / fetch coalescer) | Pending | **Removed.** Superseded by hash-bucket query sharding. |
+| Decision D9 | Ingestion shard == object-store shard | **Reversed** (D9′). The ingestion shard is still derivable from the stored hashes. |
+| Capacity | Per-shard layout | Recomputed for N = 32, including the Cortex comparison (§18) |
+
+---
+
+## 1. Summary
+
+```mermaid
+flowchart LR
+  subgraph Ingest["Raw cluster (unchanged, 256 ingestion shards)"]
+    GW[Gateway] --> K[Kafka] --> RAW[Raw FiloDB] --> RC[(Raw Cassandra<br/>chunks + ingestion_time_index)]
+  end
+  subgraph Job["Daily Spark job (new)"]
+    J1[1 Scan ingestion index:<br/>part keys of day D] --> J2[2 Hashes + bucket,<br/>plan files, sort part keys<br/>ws, ns, metric, bucket, labels]
+    J2 --> J3[3 Per file: read raw chunks,<br/>downsample all resolutions,<br/>write aligned Parquet]
+    J3 --> J4[4 Upload, manifests,<br/>tail packs, commit]
+  end
+  RC --> J1
+  RC --> J3
+  J4 --> S3[(S3 bucket per region<br/>day / ws / ns / *.parquet)]
+  subgraph DS["Downsample cluster: N = 32 query shards (new store factory)"]
+    Q0[shard 0<br/>buckets 0-7] --- Q1[shard 1<br/>buckets 8-15] --- Q31[... shard 31<br/>buckets 248-255]
+  end
+  S3 --> DS
+  P[Planner<br/>LongTimeRangePlanner + DS planner] -->|2^s leaves per query,<br/>each a bucket range| DS
+```
+
+- **Writer.** A daily Spark job reads one UTC day of raw data from Cassandra. It:
+  1. scans the ingestion-time index for part keys;
+  2. computes each series' **`partitionKeyHash`** (target-schema-aware) and **`shardKeyHash`**, plus a
+     **bucket** = top 8 bits of `fmix32(partitionKeyHash)`;
+  3. plans files per (ws, ns) and sorts by `(ws, ns, metric, bucket, labels)`;
+  4. reads raw chunks in that order and downsamples all resolutions;
+  5. writes one **labels** Parquet file and one **chunks** Parquet file per resolution, row-aligned.
+- **Reader.** The downsample cluster has its own **N query shards** (default 32), independent of the
+  256 raw ingestion shards.
+  - Query shard *k* owns a contiguous **bucket range**, so inside each metric run of every file its rows
+    are one contiguous range. Finding that range is a binary search over a tiny sorted column, with no
+    per-row hashing.
+  - Leaves fetch only their slice, in coalesced range GETs.
+  - Changing N or the per-tenant fan-out requires **no data rewrite**.
+- **Query engine.** Unchanged below `scanPartitions`. Each leaf hands one `ReadablePartition` per series,
+  spanning all days, to `RawDataRangeVector` and the range functions.
+
+---
+
+## 2. Goals, Non-Goals, Guardrails
+
+**Goals**
+- Move downsampled data to S3, which removes the Cassandra downsample keyspace and cluster.
+- Query latency competitive with today for dashboards, and better for long ranges.
+- Bounded memory and IO per query, with fail-fast before the bulk of the IO.
+- No changes to the engine below `scanPartitions`.
+- **Elastic query parallelism.** The query shard count and per-tenant fan-out are configuration, not
+  data layout.
+
+**Non-goals (v1)**
+- Store gateway.
+- Raw data in S3.
+- Persistent chunk cache.
+- SIMD/native decode.
+- Off-heap buffers.
+- F3.
+- Cross-DC repair.
+- Metadata queries on the S3 shard.
+
+**Guardrails**
+
+| Guardrail | Enforcement point |
+|---|---|
+| Max series per query | After the label filter (lower bound) and during cross-day alignment (exact). Both happen before chunk IO. |
+| Max samples per query | Before chunk IO, from the per-row sample-count columns |
+| Max bytes scanned | Before chunk IO, from chunk-file offset indexes. Index-phase bytes are charged too. |
+| Namespace with too many labels | Writer: top-X dedicated columns plus an overflow map; spill to a new file part only on size caps |
+| Single series exceeding label limits | Writer: the series is not downsampled; it is counted and written to a rejects report |
+
+---
+
+## 3. Decision Log
+
+| # | Decision | Status |
+|---|---|---|
+| D1 | Data cells hold FiloDB `BinaryVector` bytes | Decided |
+| D2 | Hybrid labels: standard columns, top-X popular columns plus overrides, overflow map. The part key is rebuilt, not stored. `s_col_indexes` is kept. | Decided |
+| D3 | Large namespaces get their own files; small namespaces are packed per ws | Decided |
+| D4 | Shared labels file; one chunks file per resolution | Decided |
+| D5 | One bucket per region | Decided |
+| D6 | Dual-write validation, then cutover | Decided |
+| D7 | Job runs once a day | Decided |
+| D8 | Time windows configurable per resolution; code not coupled to the count | Decided |
+| D9′ | **Query shards are decoupled from ingestion shards.** Work is divided by `partitionKeyHash` buckets, and both hashes are stored. (Replaces v2 D9.) | Decided |
+| D10 | `DownsamplePartKeyIndexReader` async read-only trait | Decided |
+| D11 | Abstract base class for the downsample shard | Decided |
+| D12 | Long-range: per-day IO parallelism in v1; planner time-slicing later | Decided |
+| D13 | Metadata queries return empty on the S3 shard in v1 | Decided |
+| D14 | Cross-DC repair is a separate iteration | Decided |
+| D15 | All metadata tails cached on local disk | Decided |
+| D16 | Sort key `(ws, ns, metric, bucket, canonicalLabels)`; `bucket = fmix32(partitionKeyHash) >>> (32−B)` | Decided |
+| D17 | Leaf execution pod chosen by `shardKeyHash` within the leaf's shard range; per-tenant DS spread | Decided |
+| D18 (was PD-1) | Query shard count **N = 32**; bucket bits **B = 8** (max 256 query shards without a rewrite) | Decided |
+| D19 (was PD-2) | Overflow column physical type: **Parquet `MAP<string,string>`** | Decided |
+| D20 (was PD-3) | **Combined cell**: all FiloDB chunk columns of a series (info + every vector) in **one Parquet column per window** | Decided |
+| D21 (was PD-4) | Chunk data **uncompressed by default**; `zstd` selectable per dataset | Decided |
+| D22 (was PD-5) | **3 windows per day (8h) by default**, configurable per resolution (any divisor of 24h) | Decided (v3.2; was 4 in v3.1) |
+| D23 (was PD-6) | **Full fan-out by default** (`ds-spread = log2(N)`); per-tenant overrides for smaller fan-out | Decided |
+---
+
+## 4. Background: Today's Downsample Path
+
+```mermaid
+flowchart LR
+  RC[(Raw Cassandra)] -->|every 6h<br/>token-range splits| DJ[DownsamplerMain<br/>chunks]
+  RC -->|every 6h<br/>per shard| IJ[DSIndexJobMain<br/>part keys]
+  DJ --> DSC[(DS Cassandra keyspace)]
+  IJ --> DSC
+  DSC -->|bootstrap| SH[DownsampledTimeSeriesShard<br/>Lucene index]
+  RC -->|refresh: pks_by_update_time| SH
+  SH -->|per-series readRawPartitions<br/>parallelism 30| DSC
+```
+
+Facts that shape this design (citations in Appendix B):
+- **Index and lookup.**
+  - `DownsampledTimeSeriesShard` hard-codes `PartKeyLuceneIndex`.
+  - `lookupPartitions` loads every matching `PartKeyLuceneIndexRecord` onto the heap.
+  - Limits are size estimates: `timeSeriesScanned` = 1M, `timeSeriesSamplesScannedBytes` = 300 MB, and
+    `rawScannedBytes` = 200 MB in `RawDataRangeVector`.
+- **Chunk reads.** `scanPartitions` does one Cassandra read per series. Resolution choice: the finest
+  resolution whose TTL covers the query start.
+- **Shards and hashes.**
+  - Raw ingestion uses 256 shards with spread fixed at 8:
+    `ingestionShard = (shardKeyHash & shardMask) | (partitionKeyHash & partMask)`. With spread 8 the
+    shard comes entirely from `partitionKeyHash`, and every query fans out to all 256 shards
+    (`ShardMapper.scala:93-131`).
+  - `shardKeyHash` = hash(`_ws_`, `_ns_`, metric). The metric is omitted when a target schema excludes
+    it (`RecordBuilder.scala:308-327`).
+  - `partitionKeyHash` hashes **only the target-schema labels** (plus the non-metric shard keys) when a
+    target schema applies, and otherwise all non-shard-key tags except `le`
+    (`RecordBuilder.scala:338-357`, `InputRecord.scala:668`). With a target schema, the planner routes to
+    a single shard (`SingleClusterPlanner.scala:416`).
+- **Serialization.** `PartLookupResult` is protobuf-serialized (`ProtoConverters.scala:744-768`).
+- **Chunk job.** It splits by Cassandra token range (index scan, then `IN` batches of 250) and has no
+  notion of shard.
+
+---
+
+## 5. Background: Cortex Parquet Design
+
+```
+<tenant>/<blockULID>/  0.labels.parquet  0.chunks.parquet  parquet-converter-mark.json
+labels:  l_<label> (one column per label name), s_col_indexes, s_series_hash; sorted by __name__; 1M-row row groups
+chunks:  s_data_0..N (8h windows; each cell = re-encoded Prom chunks, all encodings in one blob)
+footer:  minT, maxT, data_col_duration_ms
+query:   per block → per row group (parallel) → prefilter on page index → dictionary-evaluate pages →
+         materialize labels for matched rows → read only overlapping s_data_N pages (10 KiB coalescing)
+```
+
+Cortex divides query work by time (query-frontend split by interval) and optionally by series hash
+("vertical sharding"). In vertical sharding each shard still reads all label pages and filters series
+*after* materializing them. Our hash-bucket sort pushes that filter into the layout (§7, X16).
+
+---
+
+## 6. Deviations From Cortex
+
+| # | Cortex | FiloDB v3 | Why |
+|---|---|---|---|
+| X1 | Files per tenant block | Files per (day, ws, ns); small namespaces packed per ws | ws/ns pruning by path and manifest; delete by prefix |
+| X2 | One column per label name | Standard + **top X** (100) + `always-columnar` + **overflow map** | Bounded footers; no series dropped |
+| X3 | `s_series_hash` | `s_part_hash` + `s_shard_key_hash` + `s_bucket` + `s_schema`; part key rebuilt | Query sharding, target-schema routing, later re-sharding |
+| X4 | One blob per window (all encodings) | **Same idea**: one combined cell per window holding FiloDB `BinaryVector`s for all of the series' columns (D20) | One GET per window per slice |
+| X5 | 8h windows, 4 columns per 24h (the 4th is an inclusive-loop artifact covering only `maxT`) | **3 × 8h half-open windows** by default (same 8h duration, no near-empty 4th column), configurable per resolution, chunks cut at boundaries | Same window duration as Cortex; one fewer GET per full day |
+| X6 | One chunks file | One per resolution | Per-resolution TTL and IO isolation |
+| X7 | zstd + DELTA_LENGTH | PLAIN, uncompressed by default; zstd optional (D21) | Vectors are already compressed; zero-copy when uncompressed |
+| X8 | Bloom filter written, not read | Written **and read** | Skip row groups and files |
+| X9 | 3 footer keys | Rich FiloDB footer KV | Fail-fast, pruning, routing metadata |
+| X10 | Bucket index; HEAD + tail GET per open | Per-day manifest + tail pack with exact offsets | Bootstrap in ~2 GETs per day |
+| X11 | 10 KiB coalescing gap | 1 MiB gap, 16 MiB cap | S3 latency dominates |
+| X12 | Filter IO not charged to limits | All S3 bytes charged | Bounds runaway queries |
+| X13 | Whole shard result in memory | Streaming per series, bounded budget | Memory |
+| X14 | Stateless queriers | Shard ownership for cache affinity, but **any pod can serve any range** | Locality plus elasticity |
+| X15 | Schema computed from the TSDB index | Computed from **part keys** (stats pass) before any chunk is read | Same principle |
+| X16 | Vertical sharding filters series after reading labels | **Hash bucket in the sort key**: each shard reads only its contiguous slice of label *and* chunk pages | 1/N label IO per shard; coalesced chunk reads |
+
+---
+
+## 7. Query Sharding: Hash Buckets, Decoupled From Ingestion Shards
+
+### 7.1 Principle
+
+- The **raw cluster** keeps 256 ingestion shards. The **downsample cluster** has its own **N query
+  shards** (default 32) and its own pod count.
+- No shard number is stored in the data. Every row carries two hashes, and a **bucket** derived from
+  them, which places it in a fixed bucket space:
+
+```
+partHash  = partitionKeyHash(series, targetSchema(ws, ns, day))     // gateway function; target-schema-aware
+skHash    = shardKeyHash(ws, ns, metric, targetSchema)              // gateway function
+h         = fmix32(partHash)                                        // Murmur3 finalizer: uniform bits, independent of
+                                                                    // the low bits raw uses for ingestion shards
+bucket    = h >>> (32 − B)                                          // B = 8 → 256 buckets
+```
+
+- **Two hashes, two roles:**
+  - `partHash`, through the bucket, decides **where a row sits**, and therefore which query shard reads
+    it.
+  - `skHash` decides **which pod executes** a leaf that covers several shards (§7.4).
+- **Target-schema colocation is preserved for every N.** Series with equal target-schema label values
+  have equal `partHash`, so the same bucket, so the same query shard, whatever N and the fan-out are.
+- **The raw ingestion shard is derivable at any time:**
+  `ShardMapper.ingestionShard(skHash, partHash, spread = 8)` over 256 shards. The data never depends on
+  the raw topology.
+- **One shared implementation** (`filodb.core.sharding.PartitionHashing`) is used by the gateway, the
+  Spark job and the planner. That guarantees the stored hashes and the planner's computed hashes agree.
+
+### 7.2 Layout: bucket inside the metric run
+
+```
+sort key: (ws, ns, metric, bucket, canonicalLabels)
+
+file:  … | metric = http_requests ──────────────────────────────────────────────────── | metric = latency … |
+            bucket: 0 0 0 1 1 2 … 7 | 8 8 9 … 15 | … | 248 249 … 255                       0 0 1 … 255
+                    └ q-shard 0 ──┘└ q-shard 1 ┘     └─ q-shard 31 ─┘                        (N = 32: 8 buckets/shard)
+            within a bucket: rows sorted by canonical labels (keeps label compression and dictionary locality)
+```
+
+- Query shard *k* of N (N = 2^n ≤ 2^B) owns buckets `[k·2^(B−n), (k+1)·2^(B−n))`. That is **one
+  contiguous row range per metric run**, in the labels file and in every chunks file, because the rows
+  are aligned.
+- **Changing N** is a planner and cluster configuration change. No data is rewritten.
+- If N > 2^B for some file (old files with a smaller B), shards share buckets. The reader then adds a
+  per-row check on `fmix32(s_part_hash)` within the shared bucket. That is slower but correct. B is
+  recorded per file.
+
+### 7.3 Finding a shard's slice (no per-row hashing)
+
+For each file and each metric run that survives pruning:
+1. **Metric run rows.** Use the metric dictionary, the column index and binary search on `l__metric_`,
+   which is sorted inside a ws/ns. This gives `[runFrom, runTo)`.
+2. **Bucket range inside the run.**
+   - Read `s_bucket` pages for `[runFrom, runTo)`. They are tiny: a sorted INT16 column RLE-encodes to
+     at most 2^B runs per metric, usually already in the local label cache.
+   - Binary search for `[bucketLo, bucketHi)`, giving `[rowFrom, rowTo)`.
+   - The cost is O(log rows) per run.
+3. **Evaluate the remaining label filters, and later fetch chunks, only within `[rowFrom, rowTo)`.**
+   Page pruning comes from the offset index.
+
+Without the bucket in the sort key, every shard would read all of a run's label pages and evaluate a hash
+per row. Its rows would also be scattered across every chunk page, so every shard would fetch every page.
+Sorting by bucket turns that into a 1/N slice.
+
+### 7.4 Per-tenant fan-out (DS spread) and leaf routing
+
+```
+s   = dsSpread(ws, ns)            // per-tenant override, 0 ≤ s ≤ n; DEFAULT n = log2(N) = 5 → fan out to all shards (D23)
+L   = 2^s leaves per query
+leaf i (0 ≤ i < L) covers query shards [i·N/L, (i+1)·N/L)  →  one contiguous bucket range
+leaf i executes on owner of shard  i·N/L + (fmix32(skHash) mod (N/L))
+```
+
+```mermaid
+flowchart TB
+  subgraph Large["Large tenant: s = 5 → 32 leaves"]
+    LQ[query] --> LL0[leaf 0: buckets 0-7 → shard 0]
+    LQ --> LL1[leaf 1: buckets 8-15 → shard 1]
+    LQ --> LL31[... leaf 31: buckets 248-255 → shard 31]
+  end
+  subgraph Small["Small tenant: s = 1 → 2 leaves"]
+    SQ[query] --> SL0["leaf 0: buckets 0-127<br/>runs on shard (skHash mod 16)"]
+    SQ --> SL1["leaf 1: buckets 128-255<br/>runs on shard 16 + (skHash mod 16)"]
+  end
+```
+
+- **Small tenants issue fewer leaves, so fewer GETs.** A 50-series metric no longer costs 32 GETs per
+  day.
+- **Placement within the range depends on `skHash`.** Different tenants and metrics with small fan-out
+  then land on different pods rather than piling onto shard 0's pod. The pod still owns part of the
+  range, so its caches stay useful.
+- **Any pod can read any file.** Shard ownership is only about cache affinity, and ownership and
+  failover use `ShardMapper` as today (N shards).
+- **Leaf plan.** `MultiSchemaPartitionsExec` gains `bucketRange: Option[(Int, Int)]`, serialized in
+  `ProtoConverters`, with the executing shard as its `shard`. The Cassandra path ignores the field.
+
+### 7.5 Target schema
+
+- **Single-leaf routing.** When a query pins every target-schema label with Equals, the planner:
+  1. computes `partHash` and the bucket with `PartitionHashing`;
+  2. dispatches **one leaf** covering that bucket's shard.
+
+  This is the DS analogue of `SingleClusterPlanner.scala:416`.
+- **Record the target schema per day.** Target schemas are time-versioned config. The Spark job loads the
+  same provider as the gateway and planner, and records per (ws, ns) per day the target-schema labels
+  and version it used (`NsEntry.targetSchema`, footer `filodb.target.schema`).
+- **A target-schema change inside a query's range.** A series' `partHash`, and so its bucket, can differ
+  between days. That would split the series across leaves: two range vectors with the same key, and
+  wrong window results at the boundary.
+  - Fix: the planner **splits the query in time at each change point** that falls inside the range.
+    Within each segment all days share one bucketing, so each segment is planned normally, and the
+    segments are **stitched** with `StitchRvsExec`, with lookback handled as `LongTimeRangePlanner`
+    already does for the raw/DS boundary.
+  - Changes are rare, so this costs little.
+  - **To verify:** how the raw cluster handles the same case today (O-13). If it already has a
+    mechanism, reuse it.
+
+### 7.6 Choosing N (D18: N = 32, B = 8)
+
+| N (with 32 pods) | GETs per query | Compute parallelism for one large query | Notes |
+|---|---|---|---|
+| 16 | lowest | 16 leaves | Slow for huge metrics |
+| **32** (proposed) | low (≈ 8× fewer than 256) | 32 leaves (1 per pod) plus intra-leaf parallelism | Good default for < 1 QPS sustained, 5–10 QPS peaks |
+| 64–128 | 2–4× N=32 | 64–128 leaves | Use if large-query latency is CPU-bound |
+
+- **Intra-leaf CPU parallelism** (§12.4): a leaf with a large slice processes assembled series in
+  parallel (`mapParallelUnordered` over `RawDataRangeVector`s before the per-RV transformers). This
+  compensates for fewer leaves without adding GETs.
+- **Decided:** start at N = 32 with B = 8. N can be raised to 256 later (or lowered) without rewriting
+  data. Raising B for new days allows more.
+
+---
+
+## 8. Storage Layout
+
+### 8.1 Bucket, prefixes, files
+
+```
+s3://filodb-ds-<cell>-<region>/<root>/<dataset>/            (one bucket per region, D5)
+└── day=2026-11-27/                                          ← delete-by-time = delete this prefix
+    ├── _manifest/
+    │   ├── CURRENT                                          {"generation":"g-01JDX…", "previous":…}
+    │   └── g-01JDX…/
+    │       ├── manifest.pb.zst                              all (ws, ns, part) entries, sectioned by ws
+    │       ├── tails.bin                                    every file's metadata tail, ws-ordered
+    │       └── _SUCCESS
+    ├── ws=acme/
+    │   ├── ns=checkout/                                     LARGE namespace → own files
+    │   │   ├── g-01JDX…-p000.labels.parquet
+    │   │   ├── g-01JDX…-p000.chunks.1m.parquet
+    │   │   ├── g-01JDX…-p000.chunks.5m.parquet
+    │   │   └── g-01JDX…-p001.labels.parquet …               spill part (size caps), split at metric boundaries
+    │   └── _packed/                                         SMALL namespaces of ws=acme → shared files
+    │       ├── g-01JDX…-p000.labels.parquet                 sorted ns, metric, bucket, labels
+    │       └── g-01JDX…-p000.chunks.{1m,5m}.parquet
+    ├── ws=globex/ …
+    └── _rejects/g-01JDX…/part-*.json.zst
+```
+
+- **No shard in paths or files.** Every file contains all 2^B buckets.
+- **Packing is per workspace.** A single-ws leaf never reads another ws's bytes, and deleting a ws is a
+  prefix delete.
+- **Paths use URL-safe escaping of ws/ns values.** Paths are never parsed for data.
+- **Generation in names**, so files are immutable. Readers only follow `CURRENT` → manifest.
+
+### 8.2 Retention
+
+- **Day expiry.** Delete `day=D/` once D is older than the longest-retained resolution.
+- **Shorter resolutions** (e.g. `chunks.1m` at 30d): an S3 lifecycle rule filtered by object tag
+  `res=1m`, or the retention job where tag filters aren't available (O-2).
+- **Old generations** are deleted after `generation-gc-grace` (24h).
+- **Readers never select an expired resolution.** Resolution choice is TTL-based.
+
+### 8.3 Manifest and tail pack (per day)
+
+```mermaid
+flowchart LR
+  C[CURRENT<br/>day=D] --> M[manifest.pb.zst<br/>ws sections → ns entries]
+  M -->|entry: paths, row ranges,<br/>stats, target schema,<br/>offsets into tail pack| T[tails.bin<br/>ws-ordered metadata tails]
+  T -->|footer + column index +<br/>offset index + bloom| F1[labels tail]
+  T --> F2[chunks.1m tail]
+  T --> F3[chunks.5m tail]
+```
+
+```protobuf
+message NsEntry {
+  string ws = 1; string ns = 2; uint32 part = 3; bool packed = 4;
+  string labelsPath = 5; map<string,string> chunksPaths = 6;                 // res -> path
+  FileTail labelsTail = 7; map<string, FileTail> chunksTails = 8;           // {fileSize, tailOffset, tailLength, packOffset}
+  uint64 rowStart = 9; uint64 rowCount = 10; uint32 rgStart = 11; uint32 rgCount = 12;   // within packed file
+  bytes metricMin = 13; bytes metricMax = 14; uint64 minTs = 15; uint64 maxTs = 16;
+  map<string, uint64> samplesPerRes = 17; map<string, uint64> chunkBytesPerRes = 18;
+  TargetSchema targetSchema = 19;                                            // labels + version used this day (§7.5)
+}
+message WsSection { string ws = 1; uint32 firstEntry = 2; uint32 numEntries = 3;
+                    uint64 tailPackOffset = 4; uint64 tailPackLength = 5; }
+message DayManifest {
+  string dataset = 1; string day = 2; string generation = 3; uint32 formatVersion = 4;
+  uint32 bucketBits = 5; map<string, WindowConfig> windowsPerRes = 6; string cellLayout = 7;   // "combined" (v1); kept for format evolution
+  repeated WsSection wsSections = 8; repeated NsEntry entries = 9;
+}
+```
+
+- **One manifest and one tail pack per day per cell.** Every pod caches all of them, since every file
+  holds every bucket.
+- A single-ws query binary-searches the ws section. `WsSection` offsets allow ws-only range reads of the
+  tail pack when refreshing lazily.
+
+### 8.4 Commit protocol (atomic per day)
+
+```mermaid
+sequenceDiagram
+  participant D as Spark driver
+  participant T as Spark tasks
+  participant S3
+  participant R as DS shards (readers)
+  D->>D: generation G = new ULID
+  T->>S3: PUT parquet files under G (multipart, tagged)
+  T-->>D: per-file metadata + tail bytes
+  D->>S3: PUT G/manifest.pb.zst, G/tails.bin, G/_SUCCESS
+  D->>S3: PUT day=D/_manifest/CURRENT {generation: G, previous: G_old}  ← commit point
+  R->>S3: periodic GET CURRENT (last N days)
+  R->>S3: on change: GET manifest + tail pack, swap day atomically
+  Note over R: queries pin the generation they saw;<br/>G_old deleted after the GC grace period
+```
+
+S3 has strong read-after-write consistency, so `CURRENT` flips atomically. Cache keys include the
+generation.
+
+---
+
+## 9. File Formats
+
+### 9.1 Labels file (`*.labels.parquet`)
+
+| Column | Type | Rep | Encoding | Compr. | Stats | Bloom | Purpose |
+|---|---|---|---|---|---|---|---|
+| `l__ws_` | UTF8 | REQ | RLE_DICT | zstd | ✓ | | Constant within ws |
+| `l__ns_` | UTF8 | REQ | RLE_DICT | zstd | ✓ | | Constant in own files |
+| `l__metric_` | UTF8 | REQ | RLE_DICT | zstd | ✓ (64 B) | ✓ | Sort key |
+| `s_bucket` | INT32 (logical INT16) | REQ | RLE_DICT | zstd | ✓ | | `fmix32(s_part_hash) >>> (32−B)`. Sorted within a metric run, so ≈ 0 bytes. Slice directory (§7.3). |
+| `s_part_hash` | INT32 | REQ | PLAIN | zstd | ✗ | | Target-schema-aware `partitionKeyHash` |
+| `s_shard_key_hash` | INT32 | REQ | RLE_DICT | zstd | ✗ | | `shardKeyHash`. Constant per metric (or per ns when the target schema excludes the metric), so ≈ 0 bytes. |
+| `l_<label>` × (top X ∪ always-columnar) | UTF8 | OPT | RLE_DICT | zstd | ✓ | if NDV ≥ `bloom-min-ndv` | Dedicated labels |
+| `l__other` | **MAP\<UTF8,UTF8\>** (D19) | OPT | RLE_DICT on key and value | zstd | ✗ | ✓ value (and key) | Overflow labels |
+| `s_col_indexes` | BYTE_ARRAY bitmap | REQ | RLE_DICT (falls back to PLAIN) | zstd | ✗ | | Bit *i* set means dedicated column *i* is present. Decides which columns to read and which fields go into the part key. |
+| `s_schema` | INT32 | REQ | RLE_DICT | zstd | ✓ | | Downsample schema ID |
+| `s_min_ts`, `s_max_ts` | INT64 | REQ | DELTA_BINARY_PACKED | zstd | ✓ | | First and last sample in the day |
+| `s_n_<res>_<w>` | INT32 | REQ | DELTA_BINARY_PACKED | zstd | ✗ | | Sample count per resolution and window; columns generated from each resolution's window config |
+
+**Part key reconstruction** (not stored):
+```
+partKey = RecordBuilder.partKeyFromLabels(s_schema, l__metric_,
+            { l__ws_, l__ns_ } ∪ { dedicated[i] : bit i in s_col_indexes } ∪ l__other)
+```
+- The writer verifies that the rebuilt key is byte-identical to the original for every row (§10.4).
+
+**Overflow map (D19).** A standard Parquet `MAP` (`key_value` repeated group with `key` and `value` leaf
+columns), dictionary-encoded on both leaves, with a bloom filter on `value` (and `key`). Tools such as
+Spark, DuckDB and Trino read it natively. Filters on overflow labels are evaluated after the
+ws/ns/metric/bucket narrowing (§11.4).
+
+### 9.2 Chunks file (`*.chunks.<res>.parquet`): combined cell (D20)
+
+Row *i* is the same series as row *i* of the labels file. The row groups have identical row counts.
+
+| Column | Type | Rep | Encoding | Compression | Stats | Content |
+|---|---|---|---|---|---|---|
+| `c_<w>` for `w` in `0 until windowCount` | BYTE_ARRAY | OPT | PLAIN | **none** (default), `zstd` (option) | off | **All FiloDB chunk columns of the series for window `w`**: k chunk records, each `[info 28 B][vector₀][vector₁]…[vector_{m−1}]`, with vectors in the row schema's column order (`s_schema`). Null if no data in the window. |
+
+- **One GET per window per slice.** Parquet stores each column contiguously in a row group. Putting all
+  of a series' FiloDB columns in one Parquet column means a leaf's slice of a window is one contiguous
+  byte range. Per-column cells would need one range per FiloDB column.
+- **Bytes.** A query reads every column of the series' schema for the windows it touches (e.g.
+  `ds-gauge`: 6 vectors where 2–3 are needed). Within a coalesced range this costs far less than extra
+  S3 requests. Unwanted vectors are skipped by their length word without copying or decoding.
+- **Schema independence.** The cell is self-describing via `s_schema`, so files hold any mix of schemas
+  with no value-column union and no type-collision handling.
+- **Compression (D21).**
+  - Default **uncompressed**: FiloDB vectors are already delta, delta-delta or NibblePack encoded.
+    Uncompressed pages allow **zero-copy** `ByteBuffer.slice()`s straight into `RawChunkSet`.
+  - `data-compression = zstd` is a per-dataset option, useful if a schema family (e.g. histograms)
+    compresses well. It costs one page decompression into a pooled buffer before slicing, and the reader
+    handles both.
+  - The codec is recorded per column chunk by Parquet; `filodb.data.compression` is in the footer for
+    observability.
+
+```
+              labels.parquet                         chunks.1m.parquet (windowCount = 3)              chunks.5m.parquet (windowCount = 3)
+           ┌──────────────────────────────┐        ┌───────────────────────────────────────────┐    ┌──────────────────────────┐
+ row group │ ws ns metric bucket hashes …  │  ⇔     │ c_0         c_1         c_2                 │ ⇔  │ c_0    c_1    c_2        │
+    0      │ row 0 … row 99,999            │        │ each cell: [info|ts|min|max|sum|cnt|avg]×k  │    │                          │
+ row group │ row 100,000 …                 │  ⇔     │ …                                          │ ⇔  │ …                        │
+    1      └──────────────────────────────┘        └───────────────────────────────────────────┘    └──────────────────────────┘
+           [col idx][off idx][bloom][footer]        [col idx][off idx][footer]                         [col idx][off idx][footer]
+              00:00–08:00 → c_0   08:00–16:00 → c_1   16:00–24:00 → c_2   (UTC)
+```
+
+### 9.3 Configurable time windows (D8)
+
+Windows are configured per resolution: `windowDuration = 24h / windowCount`, and the count must divide
+24h.
+
+```
+window-count = 1   |←──────────────────────── 24h ────────────────────────→|          c_0
+window-count = 3   |←──── 8h ────→|←──── 8h ────→|←──── 8h ────→|                     c_0..c_2   ← DEFAULT (D22)
+window-count = 4   |←── 6h ──→|←── 6h ──→|←── 6h ──→|←── 6h ──→|                  c_0..c_3
+window-count = 6   |← 4h →|← 4h →|← 4h →|← 4h →|← 4h →|← 4h →|                        c_0..c_5
+                   00:00 UTC                                         24:00 UTC
+```
+
+**Rules that keep the code decoupled from the count:**
+- `w = floor((ts − dayStart) / windowDuration)`, with every value read from the footer.
+- Column names are generated, and readers never hard-code a range.
+- A count change is config-only and applies to new days. Days with different counts mix transparently in
+  one query.
+- The chunk cutter splits at window boundaries and at `max-chunk-rows` (default
+  `ceil(windowDuration/res)+1`, capped at 2,000), so a cell holds k ≥ 1 chunks.
+
+**Default: 3 windows (8h), D22.** This uses the same 8h window duration as Cortex. Cortex ends up with 4
+columns per 24h because its loop is inclusive and the 4th column covers only `maxT`; ours are half-open,
+so a day has exactly 3. Windows are configurable per resolution (any divisor of 24h), and old and new
+counts mix transparently.
+
+| Window count | Pros | Cons |
+|---|---|---|
+| 1 | 1 GET per series-slice per day | Over-reads up to 24× for short ranges |
+| **3 (default)** | Short-range queries read at most ⅓ of a day per edge; same 8h windows as Cortex | **A full-day read touches 3 column chunks, so 3 GETs per file per leaf per day** (§18.4) |
+| 4–24 | Finer pruning | More GETs for long ranges, larger footers |
+
+`max-chunk-rows` defaults to `ceil(8h / res) + 1`: 481 for 1m, 97 for 5m.
+
+### 9.4 Sort order
+
+`SeriesOrdering` is shared by the writer, the reader and future merge jobs:
+```
+(_ws_, _ns_, _metric_, bucket, canonicalLabelBytes)      // unsigned byte compare
+```
+- It is total and deterministic.
+- Secondary sort labels are **removed**. They would fragment each shard's slice into one range per
+  label value.
+- Within a bucket, rows stay in label order, which keeps compression and dictionary locality.
+- The order is stable across days for a series as long as its `partHash` is stable. A target-schema
+  change is the only exception, and it is handled by the time split in §7.5.
+
+### 9.5 Row groups, pages, footer metadata
+
+| Parameter | Labels | Chunks |
+|---|---|---|
+| Rows per row group | Same as chunks (aligned) | Planned so the largest resolution's row group ≈ 128 MiB, at most 1M rows |
+| Page target | 16 KiB; row limit 2k for filter columns (metric, `s_bucket`, hot dedicated labels), 20k for sparse columns, to bound the offset index size | 1 MiB, ≤ 2k rows |
+| Dictionary page max | 1 MiB (4 MiB `l__other`) | n/a |
+| Page checksums | on | on |
+
+**Footer KV** (every file):
+
+| Group | Keys |
+|---|---|
+| Format and identity | `filodb.format.version`, `filodb.dataset`, `filodb.generation`, `filodb.writer` |
+| Time | `filodb.day.start.ms`, `filodb.day.end.ms`, `filodb.windows` (per resolution), `filodb.resolutions` |
+| Layout | `filodb.bucket.bits`, `filodb.hash.mixer` (`fmix32`), `filodb.cell.layout` (`combined`; reserved for evolution), `filodb.data.compression`, `filodb.sort.columns` |
+| Rows | `filodb.labels.row.count` (labels and chunks asserted equal), `filodb.ns` (`[{ws, ns, rowStart, rowCount, rgStart, rgCount}]`) |
+| Labels and schema | `filodb.target.schema` (per ns), `filodb.label.catalog` (dedicated in ordinal order, with counts and NDV; overflow names with counts), `filodb.schemas` |
+| Stats and lineage | `filodb.samples.total`, `filodb.chunk.bytes.total`, `filodb.lineage` |
+
+### 9.6 Metadata tail
+
+parquet-java writes `[row groups][column indexes][offset indexes][bloom filters][footer][len][PAR1]`. The
+writer records `tailOffset`, `tailLength` and `fileSize`, and copies the tail into the day's tail pack.
+
+**Risk R1:** verify this ordering in parquet-java 1.15.x (Spark 4).
+
+### 9.7 Evolution
+
+Files are self-describing: dedicated labels, window config, bucket bits and cell layout are all per file.
+Readers support format versions N and N−1.
+
+---
+
+## 10. Writer: Daily Spark Job
+
+### 10.1 Pipeline
+
+```mermaid
+flowchart TB
+  subgraph S1["Stage 1 - index scan (map, per token split)"]
+    A1[scan ingestion_time_index<br/>for day D] --> A2[distinct part keys]
+    A2 --> A3[decode labels, schema, ws, ns, metric<br/>partHash, skHash with target schema of D<br/>bucket = fmix32 partHash top B bits<br/>allow/block + per-series guardrails]
+  end
+  subgraph S2["Stage 2 - plan (reduce on part keys only)"]
+    B1[group by ws, ns:<br/>series count, label-name counts,<br/>schemas, metric distribution] --> B2[file plan: own vs packed per ws,<br/>spill parts at metric boundaries,<br/>top-X labels, bloom columns,<br/>rows per row group]
+  end
+  subgraph S3s["Stage 3 - shuffle + sort part keys (small)"]
+    C1[repartitionAndSortWithinPartitions<br/>by fileKey, then ws, ns, metric, bucket, labels]
+  end
+  subgraph S4["Stage 4 - read, downsample, write (per task, sorted order)"]
+    D1[next block of sorted part keys] --> D2[token-aware IN batches<br/>read raw chunks for day D]
+    D2 --> D3[downsample all resolutions<br/>cut chunks at window boundaries]
+    D3 --> D4[append in sorted order to aligned writers:<br/>labels + chunks per res]
+    D4 --> D1
+    D4 --> D5[close file set → local disk → multipart upload<br/>return tail bytes + stats]
+  end
+  subgraph S5["Stage 5 - commit (driver)"]
+    E1[manifest + tail pack] --> E2[_SUCCESS] --> E3[CURRENT swap]
+  end
+  S1 --> S2 --> S3s --> S4 --> S5
+```
+
+Only part keys (~0.2–1 KB each) are shuffled. Raw chunks are read once, by the task that writes them.
+
+### 10.2 Stage 1: index scan
+
+- Uses the existing token-range splits.
+- Runs `scanPartKeysByIngestionTimeNoAsync` over `[D − widen, D+1 + widen]`, then removes duplicates.
+- For each part key, it decodes the metric, the tags, the schema ID (→ DS schema), ws and ns.
+- `partHash` and `skHash` come from `PartitionHashing` with the **target schema effective for (ws, ns)
+  on day D**. The job loads the same time-versioned target-schema provider as the gateway and planner.
+- `bucket` and `sortKey` are computed from those.
+- Allow/block filters and the per-series label guardrails apply here, so rejected series never cost a
+  chunk read.
+
+### 10.3 Stage 2: plan (part keys only)
+
+1. **Per (ws, ns):**
+   - series count and schema mix;
+   - label-name frequencies, capped at 20k names;
+   - the metric distribution, for choosing split points.
+2. **Size estimate per file and resolution:** the previous day's actual bytes per series from the
+   manifest, falling back to config defaults per schema.
+3. **File plan:**
+   - **Own vs packed.** A namespace gets its own files if `series ≥ own-file-min-series` (default 20k
+     per day) or the estimated bytes ≥ 64 MiB. Otherwise it goes to `ws=<ws>/_packed/`.
+   - **Spill parts** at metric boundaries when `max-rows-per-file` (2M) or `max-chunk-bytes-per-file`
+     (2 GiB) would be exceeded. Each part holds all buckets of its metrics, so query sharding is
+     unaffected.
+   - **Dedicated columns:** `always-columnar-labels` (plus a per-ws extension) ∪ the **top X = 100** by
+     series frequency (ties broken by name). The rest go to `l__other`.
+   - **Bloom columns:** the metric, dedicated columns with estimated NDV ≥ 1,000, and the overflow value
+     column.
+   - **Rows per row group:** `clamp(128 MiB / estBytesPerRow(largest res), 10k, 1M)`.
+4. **Broadcast** `FileKey → FileSpec`.
+
+### 10.4 Guardrails in the writer
+
+| Condition | Action |
+|---|---|
+| More than X label names in a namespace | Normal: extras go to `l__other` |
+| `l__other` dictionary over budget | Reduce rows per row group for that file |
+| Row or byte caps exceeded | Spill to the next part at a metric boundary |
+| Series has > 128 labels, a value > 4 KiB, or > 16 KiB of labels | **Not downsampled.** `ds_series_rejected{reason}` metric plus a `_rejects/` entry. |
+| Rebuilt part key ≠ original | Count, sample and write anyway during dual-write; can be made fatal later |
+| `PartitionHashing` result ≠ the gateway's (sampled check against raw part-key tables, using the ingestion shard derived from the hashes) | Alert. Correctness depends on planner/job hash parity, which is guaranteed by sharing code; the gateway check is defense in depth. |
+
+### 10.5 Stage 4: read, downsample, write
+
+- **Reads.**
+  - Process sorted part keys in blocks of 2,000.
+  - Group each block into token-aware `IN` batches of 250 and fetch them in parallel.
+  - Prefetch the next block. Memory is about 2 blocks of raw series-days (~200 MB).
+- **Downsampling.**
+  - Reuse `BatchDownsampler` for all resolutions at once.
+  - The chunk cutter closes chunks at window boundaries and at `max-chunk-rows`.
+  - Emit cells in the configured layout (§9.2).
+- **Writing.**
+  - `AlignedParquetFileSetWriter` is built on parquet-java's low-level API. It cuts row groups at the
+    same row index in the labels writer and in every chunks writer, which `ParquetWriter` 1.15.2 can't
+    do (R3).
+  - Peak memory is about one row group per open writer.
+- **Upload.** Write to local disk, then a multipart upload with checksums and tags. Speculative execution
+  is off for this stage.
+
+### 10.6 Schedule
+
+- The job runs daily at `D+1 00:00 UTC + 3h`, gated on raw ingestion having caught up.
+- The `_ingestion_time_index` TTL (3 days) leaves about 2 days of retry slack. Alert if a day isn't
+  committed by `D+1 + 24h`.
+- **Freshness.** Day D becomes queryable at about D+1 04:00–06:00 UTC. `latestDownsampleTimestampFn` must
+  use the last committed day. Verify raw retention for pre-agg datasets (O-6).
+- During dual-write the existing 6-hourly Cassandra jobs keep running unchanged.
+
+---
+
+## 11. Reader: ObjectStorePartKeyIndex
+
+### 11.1 Interface (D10)
+
+```mermaid
+classDiagram
+  class DownsamplePartKeyIndexReader {
+    <<trait>>
+    +lookup(filters, start, end, bucketRange, limits, qs) Task~IndexLookupResult~
+    +labelNames(...) Task~Seq~
+    +labelValues(...) Task~Seq~
+    +partKeys(...) Task~Seq~
+    +readyState IndexReadyState
+  }
+  class LuceneDownsampleIndexAdapter
+  class ObjectStorePartKeyIndex {
+    -DayManifestCache manifests
+    -TailCache tails
+    -LabelBlockCache labelBlocks
+    -ObjectStoreClient client
+  }
+  DownsamplePartKeyIndexReader <|.. LuceneDownsampleIndexAdapter
+  DownsamplePartKeyIndexReader <|.. ObjectStorePartKeyIndex
+```
+
+`ChunkSource.lookupPartitionsAsync` is added with a default that wraps the sync method.
+`MultiSchemaPartitionsExec` and the metadata plans switch to it.
+
+### 11.2 Bootstrap and refresh (D15)
+
+```mermaid
+sequenceDiagram
+  participant Pod as DS pod (any shards)
+  participant Disk as Local disk cache (PVC)
+  participant S3
+  Pod->>Disk: load cached CURRENT / manifests / tail packs
+  loop each day in retention, newest first
+    Pod->>S3: GET day=D/_manifest/CURRENT (if missing/stale)
+    Pod->>S3: GET G/manifest.pb.zst
+    Pod->>S3: GET G/tails.bin
+    Pod->>Disk: store
+  end
+  Note over Pod: ready once all days' manifests are present;<br/>a query on a day whose tail pack is missing fetches it on demand
+  loop every 10m
+    Pod->>S3: GET CURRENT for the last 3 days
+    Pod->>S3: on change: GET manifest + tail pack, swap day atomically
+  end
+```
+
+- Every pod caches **all** days' manifests and tail packs, because every file holds every bucket. That's
+  about 366 GETs per pod per bootstrap, and a few GB on disk (§18.3).
+- **Heap:** compact manifests plus parsed footers in an LRU bounded by bytes (512 MiB).
+- A PVC for the cache directory makes restarts warm.
+
+### 11.3 Query flow (one leaf)
+
+```mermaid
+sequenceDiagram
+  participant L as Leaf (bucketRange)
+  participant Sh as ObjectStoreDS Shard
+  participant Ix as ObjectStorePartKeyIndex
+  participant C as Caches
+  participant S3
+  participant CS as ObjectStoreColumnStore
+  participant QE as Query engine
+  L->>Sh: lookupPartitionsAsync(filters, [start,end], bucketRange)
+  Sh->>Ix: lookup
+  Ix->>C: days → manifest ws section → ns entries (prune: ns, metric range, time, catalog)
+  Ix->>C: tails (footer, page index, bloom)
+  Ix->>Ix: G0–G1 checks
+  Ix->>C: metric run rows, then s_bucket pages → slice [rowFrom,rowTo) per run
+  C-->>S3: miss → coalesced GET (1 MiB blocks)
+  Ix->>Ix: evaluate remaining filters within slices → RowRanges; G2
+  Ix->>Ix: s_n_* for matched rows → G3
+  Ix->>Ix: materialize labels (s_col_indexes) → rebuild part keys → align across days; G5
+  Ix-->>Sh: IndexLookupResult
+  Sh->>CS: chunk bytes from chunk tails → G4
+  Sh-->>L: PartLookupResult(storeHandle)
+  L->>Sh: scanPartitions
+  Sh->>CS: per-day iterators over slice rows, coalesced GETs
+  CS->>S3: GET ranges (bounded in-flight)
+  CS-->>QE: PagedReadablePartition per series (all days)
+```
+
+### 11.4 Filter evaluation per (day, file)
+
+1. **ws/ns.**
+   - `_ws_` Equals: binary search the manifest ws section (the 99% case).
+   - `_ns_` Equals/In: direct; `_ns_` regex: scan the section.
+   - No ws/ns filter: all sections, bounded by `max-files-per-query`.
+2. **File pruning:**
+   - time overlap and the metric range;
+   - the catalog: an Equals on a label absent from the file means no match;
+   - bloom filters per row group;
+   - row-group stats;
+   - packed files restricted to the namespace's row and row-group range.
+3. **Slice:** metric run, then the bucket range within it (§7.3).
+4. **Page prefilter within the slice** (column and offset index): Equals/In by range, prefix regex by
+   range, other regex with no pruning, Not as a pass-through.
+5. **Page filter:**
+   - Fetch label pages from the block cache, falling back to S3.
+   - Decode each dictionary once and evaluate constraints on its entries (regex memoized per entry),
+     scanning the RLE index stream to get `RowRanges`, then intersect.
+6. **Time filter:** `s_min_ts ≤ end && s_max_ts ≥ start`.
+7. **Overflow constraints:**
+   - Check the value bloom filter, and the key dictionary for the key.
+   - Find candidate value-dictionary entries.
+   - Walk the key and value streams in lockstep (by repetition level), keeping rows where some position
+     has `key == k && value ∈ candidates`.
+   - Absence (`k=""`) matches rows with no such key.
+   - PLAIN fallback pages are scanned directly and charged to limits.
+
+### 11.5 Label materialization and series alignment
+
+1. Take the union of `s_col_indexes` over matched rows to get the dedicated columns to read. Then read
+   those columns, plus `l__other` and `s_schema`, for pages overlapping the matched ranges.
+2. Rebuild part keys with a reusable `RecordBuilder` per query task.
+3. **Align series across days with a hash join** on part-key bytes:
+   `HashMap[partKey → seriesId]` plus a per-day array of `(rowIndex, seriesId)` in file order. The
+   distinct count is checked against the limit as entries are added (G5).
+4. Series are emitted in `sortKey` order. All days share one bucketing within a planned time segment
+   (§7.5), so each day's rows are consumed in ascending order.
+
+### 11.6 Metadata queries (D13)
+
+- In v1, `labelNames`, `labelValues`, `labelValuesWithFilters`, `partKeysWithFilters` and
+  `scanTsCardinalities` return **empty** on this store.
+- `CardinalityManager` and metering are disabled.
+- Opens: O-3 (set `resultCouldBePartial` with a reason), O-4 (routing of metadata queries for recent
+  ranges), O-12 (design for the next iteration). The catalog and dictionary pages already contain the
+  needed data.
+
+---
+
+## 12. Reader: ObjectStoreColumnStore
+
+### 12.1 Shape
+
+- **Write half:** `ObjectStoreDownsampleWriter` (Spark).
+- **Read half:** `readChunks(handle, colIds, res): Observable[RawPartData]`.
+- `ChunkSink.write` throws `UnsupportedOperationException`. `readRawPartitions(MultiPartitionScan)` is
+  for tools and tests only.
+
+### 12.2 Client and range planning
+
+- **`ObjectStoreClient`:** S3 implementation (AWS SDK v2 async) plus a local-FS one for tests.
+- **Burst protection** (5–10 QPS peaks):
+  - retries with jittered backoff;
+  - **adaptive (AIMD) concurrency per key prefix** on `503 SlowDown`;
+  - a per-pod GET-rate token bucket;
+  - in-flight limits (256 requests / 2 GiB);
+  - optional hedged GETs.
+- **`RangePlanner`:** merges sorted page ranges while `gap ≤ 1 MiB` and the merged range stays
+  ≤ 16 MiB.
+- **Single-flight chunk-range cache.** In-memory, keyed by `(path, offset, length)`, 60 s TTL, 256 MiB.
+  Identical GETs from concurrent loads of the same dashboard collapse into one.
+
+### 12.3 Chunk fetch and decode (per day file, per slice)
+
+1. **Windows** overlapping `[chunkMethod.start, chunkMethod.end] ∩ day`, from the footer.
+2. **Pages:** the offset index of each touched `c_<w>` column, mapped to the
+   slice's matched rows, then coalesced into GETs. Bytes were already checked (G4).
+3. **Stream:**
+   - Parse the v2 page header and the definition levels.
+   - If the column chunk is zstd-compressed (optional, D21), decompress the page into a pooled buffer
+     first. Uncompressed pages are used in place.
+   - Slice cells zero-copy and parse chunk records (`info`, then each vector by length word).
+   - Build `RawChunkSet(info, vectors)` for the requested `colIds`, with empty buffers for the other
+     columns.
+4. Range buffers are released once consumed.
+
+Decoding uses `parquet-column`, `parquet-format-structures` and `parquet-encoding`, with **no Hadoop on
+the server classpath** (R2).
+
+### 12.4 Cross-day assembly and intra-leaf parallelism
+
+```
+series (sortKey order):  S1        S2        S3        S4
+day 1 rows (file order): r3 ──┐    r7 ──┐              r12 ─┐
+day 2 rows (file order): r1 ──┤    r5 ──┤    r6 ──┐    r9 ──┤
+day 3 rows (file order): r2 ──┘              r4 ──┘    r8 ──┘
+emit:  RawPartData(S1) = chunks(d1,r3) ++ chunks(d2,r1) ++ chunks(d3,r2)   ...
+```
+
+- **Identity** is resolved at lookup with the hash join from §11.5. The chunk iterators of a series are
+  then **simply concatenated**, because days don't overlap in time. No heap merge is needed.
+- **Why assembly is required.** One partition per (series, day) would produce duplicate range-vector
+  keys, and wrong window results across midnight.
+- **Memory.** The per-query budget (256 MiB) is split across the day iterators, with a pod-wide
+  in-flight limit of 2 GiB.
+- **Parallelism:**
+  - IO: day iterators prefetch concurrently (16 per leaf).
+  - CPU: assembled series flow through `mapParallelUnordered(leaf-cpu-parallelism)` into
+    `RawDataRangeVector` and the per-RV transformers (`PeriodicSamplesMapper`). This compensates for N
+    being smaller than 256 (§7.6). The implementation must confirm which transformers are per-RV and
+    safe to parallelize; aggregations stay downstream.
+
+---
+
+## 13. ObjectStoreDownsampledTimeSeriesShard and Code Sharing
+
+```mermaid
+classDiagram
+  class DownsampledShardBase {
+    <<abstract>>
+    #schemas, shardNum, downsampleConfig, stats
+    #isReadyForQuery
+    +chooseDownsampleResolution(chunkMethod)
+    +enforceLimits(estimates, qContext)
+    +makePagedPartition(raw, schemaId, res, colIds)
+    +statsGroup(filters)
+    +recoverIndex()* Future
+    +lookupPartitionsAsync(...)* Task~PartLookupResult~
+    +scanPartitions(lookup, colIds, qs)* Observable~ReadablePartition~
+  }
+  class CassandraDownsampledTimeSeriesShard {
+    -PartKeyLuceneIndex
+    -ColumnStore (Cassandra)
+  }
+  class ObjectStoreDownsampledTimeSeriesShard {
+    -ObjectStorePartKeyIndex
+    -ObjectStoreColumnStore
+    +metadata APIs → empty (v1)
+  }
+  DownsampledShardBase <|-- CassandraDownsampledTimeSeriesShard
+  DownsampledShardBase <|-- ObjectStoreDownsampledTimeSeriesShard
+  class DownsampledTimeSeriesStore { +shardFactory }
+  DownsampledTimeSeriesStore o-- DownsampledShardBase
+```
+
+| Responsibility | Base | Cassandra | Object store |
+|---|---|---|---|
+| Readiness, resolution choice, stats, limit policy, `makePagedPartition` | ✓ | | |
+| Index bootstrap and refresh | | Lucene from Cassandra | day manifests and tail packs |
+| `lookupPartitionsAsync` | | Lucene records | `storeHandle` + `bucketRange` |
+| `scanPartitions` | | per-series reads | streamed slice assembly |
+| Metadata | | ✓ | empty (v1) |
+
+- **`PartLookupResult.storeHandle: Option[StoreLookupHandle]`.** It is node-local and excluded from the
+  protobuf. If a plan is deserialized elsewhere, the shard redoes the lookup from the filters and the
+  bucket range (O-5). `pkRecords` is left empty on this path.
+- **Shard semantics.**
+  - A DS "shard" is a unit of ownership (cache affinity) plus a default bucket range.
+  - `ShardMapper` for the DS dataset uses `numShards = N` (e.g. 32), with assignment and failover as
+    today.
+  - A leaf may cover a bucket range wider than its executing shard (small fan-out, §7.4). The executing
+    pod reads files directly, so no data movement is involved.
+- **Wiring.**
+  - `ObjectStoreDownsampledTSStoreFactory` is selected by `filodb.store-factory`, with no Cassandra
+    dependency once data-shape stats move to the job (O-7).
+  - The DS dataset config gets its own `num-shards` and `dsSpread` provider, independent of raw.
+
+**Planner changes**
+
+| Change | Where |
+|---|---|
+| DS cluster `numShards = N`; leaves = `2^dsSpread(ws, ns)` bucket ranges; executing shard chosen by `skHash` | DS `SingleClusterPlanner` instance (§7.4) |
+| Target-schema single-leaf routing via `PartitionHashing` | same (§7.5) |
+| Time split + stitch at target-schema change points inside the range | same (§7.5) |
+| `latestDownsampleTimestampFn` = last committed day | `LongTimeRangePlanner` |
+| Audit for any assumption that DS `numShards` equals raw `numShards` | planners, `ShardMapper` users (O-14) |
+| Dual-write shadow reads and time-based routing | §16 |
+
+---
+
+## 14. Query Guardrails and Fail-Fast
+
+```
+                       IO performed so far                          check
+  ┌──────────────────────────────────────────────────────────┐
+  │ G0  plan: days × files ≤ max-files-per-query             │  none (cached manifests)
+  │ G1  manifest rows × (bucket share of leaf) upper bound   │  none
+  ├──────────────────────────────────────────────────────────┤
+  │ G2  after label filter in slice: max_d(rows) > series    │  s_bucket + filter-column label pages
+  │ G3  Σ s_n_<res>_<w> (prorated) × bytes/sample > limit    │  + tiny s_n pages
+  │ G5  distinct series while aligning across days > limit   │  + label materialization pages
+  │ G4  Σ chunk page sizes (offset index) + label bytes      │  + nothing (tails on disk)
+  ╞══════════════════════════════════════════════════════════╡  ← no chunk bytes fetched above this line
+  │ G6  streaming: fetched-bytes counter; rawScannedBytes     │  chunk pages
+  │ G7  deadline / cancellation stops in-flight GETs         │
+  └──────────────────────────────────────────────────────────┘
+```
+
+- **Limits are per leaf**, as today: `enforcedLimits` and `warnLimits` from `plannerParams`, raising
+  `QueryLimitException(reason)`.
+- **All S3 bytes count**, label pages included.
+- **Per-pod protection:** in-flight bytes and requests limits, the GET rate limiter, and the existing
+  query concurrency limits.
+
+---
+
+## 15. Long-Range Queries
+
+- **L1 (v1):** per-day IO parallelism inside each leaf, plus intra-leaf CPU parallelism (§12.4).
+- **L2 (later):** general planner time slicing plus `StitchRvsExec`, evaluated if profiles show
+  CPU-bound long ranges. The same split-and-stitch mechanism is already needed for target-schema change
+  points (§7.5), so L2 reuses it.
+- **Resolution** is chosen per leaf as today. Mixed resolution per day is future work.
+
+---
+
+## 16. Migration: Dual-Write Validation
+
+```mermaid
+gantt
+  dateFormat  YYYY-MM-DD
+  title Dual-write migration (illustrative)
+  section Writers
+  Existing 6h Cassandra DS jobs        :active, w1, 2027-01-01, 240d
+  New daily S3 job                     :w2, 2027-01-01, 365d
+  section Validation
+  Offline file validator (Spark)       :v1, 2027-01-08, 30d
+  Shadow queries (sampled, compare)    :v2, 2027-01-20, 45d
+  section Routing
+  S3 serves days >= cutover-from       :r1, 2027-03-06, 300d
+  Cassandra DS serves days < cutover-from (ages out) :r2, 2027-03-06, 183d
+  section Decommission
+  Stop Cassandra DS job + cluster      :milestone, 2027-09-05, 0d
+```
+
+1. **Shadow write.**
+   - Both jobs run (about 2× raw Cassandra read load; stagger start times).
+   - `ParquetDsValidator` compares part keys, series sets and decoded samples against Cassandra DS for
+     sampled days.
+2. **Shadow read.**
+   - Deploy a new DS StatefulSet with the object-store factory and N query shards.
+   - Sampled leaves go to both clusters. The Cassandra result is returned, and the two are compared
+     asynchronously.
+3. **Cutover by time.**
+   - `[cutover-from, raw boundary)` goes to S3, older ranges go to Cassandra DS.
+   - Rollback is a config flip while the Cassandra job still runs.
+   - Optional backfill (O-1).
+4. **Decommission** the Cassandra DS cluster.
+
+---
+
+## 17. Caching
+
+| Cache | Content | Medium | Bound | Key |
+|---|---|---|---|---|
+| Manifests | `CURRENT` + day manifests (all days) | Disk + compact heap | small | `(dataset, day, generation)` |
+| Tail packs | Metadata tails of every file (all days) | **Local disk** (PVC) | ≈ 3–6 GB per pod (§18.3) | `(day, generation)` |
+| Parsed footers | Footer, page index and bloom objects | Heap LRU, bytes-bounded | 512 MiB | file path |
+| Label pages | Labels file bytes in 1 MiB aligned blocks | Local SSD LRU | 50 GiB per pod | `(path, block)` |
+| Chunk single-flight | Recently fetched chunk ranges | Heap | 256 MiB, 60 s TTL | `(path, offset, length)` |
+| Chunks (persistent) | — | — | — | Not in v1. A ghost cache measures the would-be hit rate (O-8). |
+
+The label-page cache is naturally partitioned. Each pod reads mostly its own bucket slices, plus the
+small `s_bucket` and metric pages it needs to locate them.
+
+---
+
+## 18. Capacity Model and Comparison With Cortex
+
+### 18.1 Assumptions (replace with real numbers, O-9)
+
+| Parameter | Value |
+|---|---|
+| Raw ingestion shards | 256 (unchanged) |
+| DS query shards / pods | **N = 32**, on 32 pods (1 shard per pod; 2–4 per pod is also possible) |
+| Namespaces / workspaces per cell | 300 / 50 |
+| Series per cell per day | ~30M (avg 100k per namespace) |
+| Resolutions | 2 (1m, 5m), both with 3 windows (8h) |
+| Retention | 183 days |
+| Load | **< 1 QPS sustained, 5–10 QPS peaks** (dashboards on historical data) |
+
+### 18.2 Objects
+
+| Layout | Labels files per day | Objects per day (cell) | Objects at 183 days |
+|---|---|---|---|
+| v2 (per ingestion shard, packed per ws) | ~80 × 256 | ~61k | ~11M |
+| **v3 (per ws/ns, packed small)** | ~200 (≈ 150 own + 50 packed) | **~600** + 3 manifest objects | **~110k** |
+
+### 18.3 Metadata on every pod
+
+| Item | Per day (cell) | 183 days (per pod; every pod holds all) |
+|---|---|---|
+| Labels tails (30M rows; 2k-row pages on ~6 filter columns, 20k-row pages on ~110 sparse columns) | ~10–20 MB | ~2–4 GB |
+| Chunks tails (combined cells, 3 window columns, 1 MiB pages, 2 resolutions) | ~3–8 MB | ~0.5–1.5 GB |
+| **Total local disk** | | **≈ 3–6 GB per pod** (unchanged in practice) |
+| Bootstrap GETs per pod | 2 per day | **~366** |
+
+### 18.4 S3 GETs per query (warm label cache, combined cells, 3 windows)
+
+**Per leaf, per day file:** one GET per **window touched**, since each window is its own Parquet column
+chunk and a leaf's slice of it is one contiguous range. Fully covered days touch 3 windows; the edge
+days of a range touch 1–3. Cold label slices add about 1–3 GETs.
+
+| Query (single ws/ns) | Full fan-out (32 leaves, D23 default) | Small tenant override, s = 2 (4 leaves) |
+|---|---|---|
+| 8 hours | ~32–64 | ~4–8 |
+| 1 day | ~100–130 | ~12–16 |
+| 7 days | **~670–750** | ~85–95 |
+| 30 days | **~2.9k–3k** | ~360–380 |
+
+| Load | GET/s (cell-wide) | Per day prefix | Per pod (32 pods) | Cost per month per cell |
+|---|---|---|---|---|
+| Sustained 1 QPS, 7-day | ~670–750 | — | ~25 | **~$0.7k–$0.8k** |
+| Sustained 1 QPS, 30-day | ~2.9k–3k | — | ~95 | **~$3k** |
+| Realistic sustained (< 1 QPS, mixed) | ~0.4k–1.5k | — | ≤ 50 | **~$0.4k–$1.5k** |
+| Peak 10 QPS, 30-day (distinct dashboards) | ~29k–30k | ~1k | ~0.9k | (minutes) |
+| Peak 10 QPS, 30-day (same dashboard, many users) | ~3k (single-flight) | small | small | |
+
+**Peak load stays within S3 per-prefix limits** (≥ 5.5k GET/s; ~1k used) **and pod capacity** (~5k
+GET/s; ~0.9k used).
+
+**Effect of the 3-window default.**
+- Long-range queries cost about 3× the GETs of one window per day. The extra request cost is about
+  $2k/month per cell at a sustained 1 QPS of 30-day queries, and much less at today's under-1-QPS load.
+- Short-range queries read about 3× fewer bytes per day.
+- If long-range GET cost dominates in production, set `windows."5m".count = 1` for the coarse resolution
+  only. Long-range queries use it anyway, so this is a config change for new days.
+
+### 18.5 Comparison with Cortex (same tenant and QPS)
+
+The Cortex numbers are modelled from its code: one 24h block per day, one Parquet shard, one column per
+label name, and memcached subrange caches (Appendix A).
+
+| Scenario | Cortex (cold memcached) | Cortex (warm, repeat loads) | FiloDB v2 (per ingestion shard) | **FiloDB v3 (N = 32, combined)** | FiloDB v3, small tenant s = 2 |
+|---|---|---|---|---|---|
+| GETs per 7-day query | ~175–1k, typ. ~300 | ≈ 0 | ~1.8k–3.6k | **~670–750** | ~85–95 |
+| GETs per 30-day query | ~750–4.2k, typ. ~1.4k | ≈ 0 | ~7.7k–11.5k | **~2.9k–3k** | ~360–380 |
+| Peak 10 QPS × 30-day, GET/s (distinct) | ~14k | n/a | ~77k–115k | **~29k–30k** | ~3.6k–3.8k |
+| Peak, same dashboard, many users | ~1.4k (first load) | ≈ 0 | — | **~3k** (single-flight) | small |
+| Label-phase GETs (cold) | ~30 per block (one per label column) | ≈ 0 | low (local cache) | **low**: 1/N slice, local cache | low |
+
+**Takeaways**
+- **Chunk-phase GETs scale the same way in both systems.** Cortex also reads one range per data column
+  per block (3–4 per day). Its typical ~1.4k for 30 days assumes its matched series fit in a few ranges
+  per column, because one reader covers the whole tenant-day.
+- **At full fan-out FiloDB issues about 2× Cortex's cold GETs for long ranges.** Each of the 32 leaves
+  pays one range per window. In return, a query gets 32-way parallelism, and label-phase GETs are near
+  zero (local cache, 1/N slices), where Cortex pays ~30 per block cold.
+- **For small tenants FiloDB issues fewer GETs than Cortex**, using per-tenant fan-out overrides.
+- **Knobs if GET cost matters:** a smaller N, fewer windows for the coarse resolution (§18.4), or
+  fan-out overrides. All are config-only. Cortex still wins on repeated loads (shared memcached); the
+  single-flight cache covers bursts of the same dashboard, and a persistent chunk cache remains an
+  option (O-8).
+
+---
+
+## 19. Configuration
+
+```hocon
+filodb.objectstore-downsample {
+  enabled = false
+  client {
+    type = "s3"                         # s3 | localfs
+    bucket = "filodb-ds-<cell>-<region>"
+    root-prefix = ""
+    max-in-flight-requests = 256
+    max-in-flight-bytes = 2 GiB
+    request-timeout = 10s
+    retries = 5
+    adaptive-concurrency = true         # AIMD per key prefix on 503 SlowDown
+    max-get-rate-per-pod = 4000
+    hedge-after-percentile = 0          # 0 = off
+  }
+  format {
+    bucket-bits = 8                     # D18: B, max query shards = 2^B
+    windows {                           # per resolution; count must divide 24h (D22)
+      default { count = 3 }             # 3 × 8h (Cortex's window duration)
+      # "5m" { count = 1 }              # example override for a coarse resolution
+    }
+    data-compression = "uncompressed"   # D21: uncompressed (default) | zstd
+    zstd-level = 1                      # used only when data-compression = zstd
+  }
+  writer {
+    job-start-delay = 3h
+    own-file-min-series = 20000         # per day
+    own-file-min-bytes = 64 MiB
+    max-rows-per-file = 2000000
+    max-chunk-bytes-per-file = 2 GiB
+    target-row-group-bytes = 128 MiB
+    max-rows-per-row-group = 1000000
+    packed-min-row-group-rows = 10000
+    max-chunk-rows = auto               # ceil(windowDuration/res)+1, capped (8h windows: 481 @1m, 97 @5m)
+    max-chunk-rows-cap = 2000
+    always-columnar-labels = ["_ws_", "_ns_", "_metric_"]
+    always-columnar-labels-by-ws { }
+    max-dedicated-labels = 100          # top X
+    bloom-min-ndv = 1000
+    bloom-fpp = 0.01
+    max-overflow-dictionary-bytes = 4 MiB
+    max-labels-per-series = 128
+    max-label-value-bytes = 4 KiB
+    max-series-label-bytes = 16 KiB
+    stats-max-label-names = 20000
+    read-block-series = 2000
+    partkey-rebuild-mismatch-fatal = false
+  }
+  reader {
+    refresh-interval = 10m
+    refresh-lookback-days = 3
+    day-parallelism = 16
+    leaf-cpu-parallelism = 8
+    coalesce-max-gap = 1 MiB
+    coalesce-max-range = 16 MiB
+    per-query-inflight-bytes = 256 MiB
+    max-files-per-query = 20000
+    cache-dir = "/var/filodb/os-cache"  # PVC recommended
+    footer-heap-max-bytes = 512 MiB
+    label-block-cache-max-bytes = 50 GiB
+    label-block-size = 1 MiB
+    chunk-singleflight-max-bytes = 256 MiB
+    chunk-singleflight-ttl = 60s
+    metadata-queries-enabled = false    # D13
+  }
+  query-sharding {
+    num-shards = 32                     # D18: N, power of two ≤ 2^bucket-bits; independent of raw num-shards
+    ds-spread-default = 5               # D23: log2(N) → fan out to all shards
+    ds-spread-overrides = []            # [{ _ws_ = "...", _ns_ = "...", spread = 2 }]
+  }
+  retention { generation-gc-grace = 24h }
+}
+```
+
+---
+
+## 20. Implementation Plan and Testing
+
+```mermaid
+flowchart LR
+  P0[P0 Interfaces + hashing<br/>async lookup, index reader trait,<br/>storeHandle, DownsampledShardBase,<br/>shared PartitionHashing] --> P1[P1 Format lib 'objectstore':<br/>schema, aligned writer, tail parser,<br/>page/cell decoder, RangePlanner,<br/>S3 client]
+  P1 --> P2[P2 Spark job:<br/>index scan, hashes, plan, sort,<br/>read+downsample+write, commit,<br/>retention, validator]
+  P1 --> P3[P3 Reader:<br/>slice location, filters,<br/>materialization, alignment,<br/>streaming, caches, limits]
+  P0 --> P3
+  P3 --> P4[P4 Shard + store factory<br/>+ metrics]
+  P0 --> P5[P5 Planner: DS num-shards,<br/>bucket-range leaves, DS spread,<br/>target-schema routing + split/stitch,<br/>shadow reads, time routing]
+  P4 --> P6[P6 Load tests + tuning:<br/>N, windows, fan-out, coalescing]
+  P2 --> P6
+  P5 --> P6
+```
+
+**P0 – Interfaces and hashing** (no behavior change)
+- `DownsamplePartKeyIndexReader` plus the Lucene adapter.
+- `lookupPartitionsAsync`.
+- `PartLookupResult.storeHandle`.
+- `DownsampledShardBase`.
+- A shard factory in `DownsampledTimeSeriesStore`.
+- `PartitionHashing`, extracted from `RecordBuilder` and `InputRecord`, used by the gateway. Its unit
+  tests must show byte-for-byte parity with the current gateway output, including target schema.
+
+**P1 – Format library** (new sbt module `objectstore`)
+- `SeriesOrdering`, the schema builders, footer, manifest and tail-pack codecs.
+- `AlignedParquetFileSetWriter`, `ParquetTail`, `PageDecoder` (zero-copy; zstd path), the combined-cell codec,
+  `RangePlanner`, `ObjectStoreClient`.
+- JMH benchmarks:
+  - uncompressed vs zstd for the combined cells, per schema family (to guide the zstd option);
+  - label compression with bucket sorting vs label-only sorting (B = 8);
+  - overflow `MAP` filter evaluation cost.
+- **Risks:**
+  - **R1:** tail ordering in parquet-java 1.15.x.
+  - **R2:** no Hadoop on the server classpath; Parquet version aligned with Spark.
+  - **R3:** lockstep row-group alignment.
+
+**P2 – Spark job.** `ObjectStoreDownsamplerMain` (stages 1–5), the target-schema provider in the job,
+`ObjectStoreRetentionMain`, `ParquetDsValidator`.
+
+**P3 – Reader.** Slice location (§7.3), filters (dedicated and overflow), materialization and part-key
+rebuild, alignment, streaming with intra-leaf parallelism, caches, G0–G7.
+
+**P4 – Shard and factory, with metrics:**
+- GETs and bytes per phase;
+- cache hit ratios;
+- slice sizes per leaf, and the bucket-size histogram (skew);
+- `SlowDown` count;
+- ghost-cache hit rate.
+
+**P5 – Planner and migration:**
+- DS `num-shards` and the DS spread provider;
+- `bucketRange` on leaves (proto);
+- executing-shard choice by `skHash`;
+- target-schema single-leaf routing, and split + stitch at change points;
+- `latestDownsampleTimestampFn`;
+- audit of shard-count assumptions;
+- shadow reads and time routing.
+
+**P6 – Load tests**, including the burst gate: 10 QPS of 30-day dashboards for 5 minutes on freshly
+written days. Tune N, the per-resolution window counts, fan-out overrides and the coalescing parameters.
+
+**Testing**
+
+| Area | Tests |
+|---|---|
+| Hashing | `PartitionHashing` parity with the gateway (with and without target schema) |
+| Ordering and part keys | Property tests that `SeriesOrdering` is total. Part-key rebuild round trip per schema, including `s_col_indexes` and empty-vs-absent values. |
+| Slicing | For random N ≤ 2^B and fan-out s, the union of leaf slices equals all rows exactly once, per file and per day. Old files with a smaller B take the per-row fallback. |
+| Target schema | Single-leaf routing returns the same result as full fan-out. A change inside the range gives correct stitched results at the change boundary (`rate` across it). |
+| Format | Decoder differential tests against parquet-java. Interop reads of the labels files with DuckDB/pyarrow. Lockstep alignment. Window counts 1, 3 and 6 mixed within a query. Uncompressed and zstd cells. |
+| Equivalence | Cassandra DS and S3 paths return identical results across schemas and functions, including across midnight |
+| Limits | Each G-check rejects before the IO it claims to precede (IO counters) |
+| Elasticity | Changing N and the DS spread at runtime gives identical results |
+| Faults | Latency, 5xx/`SlowDown`, truncation, mid-query generation swap, expired-resolution 404 |
+
+---
+
+## 21. Opens, Pending Decisions, Deferred Work
+
+### Pending decisions
+None. PD-1 to PD-6 were resolved in review round 4 (D18–D23, §3).
+
+### Opens
+
+| # | Open | Proposed handling |
+|---|---|---|
+| O-1 | Backfill Cassandra DS history, or let it age out | Decide after validation |
+| O-2 | AWS S3 vs S3-compatible (tag lifecycle, limits, consistency) | Assume AWS; verify |
+| O-3 | Empty metadata results: set `resultCouldBePartial` + reason? | Yes |
+| O-4 | Metadata queries for recent ranges route to raw? | Verify |
+| O-5 | When, if ever, is a finalized `SelectRawPartitionsExec` deserialized on another node? | Verify; re-lookup fallback |
+| O-6 | Pre-agg datasets: same format; raw retention vs daily cadence | Same format; verify |
+| O-7 | Move data-shape stats into the Spark job | Move |
+| O-8 | Persistent chunk cache, decided from ghost-cache data | v2 |
+| O-9 | Real numbers: namespaces/workspaces, series per namespace, label names, query range distribution (QPS known) | Validates N, the window counts and packing thresholds in P6 |
+| O-10 | Production use of `target-schema` (which datasets, how often it changes) | Affects §7.5 |
+| O-11 | Tiny-query latency (one S3 round trip ≈ 30–60 ms vs ~5 ms Cassandra) | Accept |
+| O-12 | Metadata query support design for the next iteration | Next iteration |
+| O-13 | How the raw cluster handles a target-schema change within a query range today; reuse it for §7.5 | Verify |
+| O-14 | Audit the planner and coordinator for assumptions that DS `numShards` == raw `numShards` | P5 |
+| O-15 | Is `fmix32(partitionKeyHash)` bucket distribution uniform on real data? Check with the bucket-size histogram. | P2 validation |
+
+### Deferred
+1. **Cross-DC repair** (D14). Either dedupe both DCs' raw data then downsample once, or merge regions'
+   files and rewrite. Generations, `CURRENT` and the deterministic `SeriesOrdering` support both.
+2. Store gateway.
+3. Raw data in S3.
+4. Persistent chunk cache.
+5. SIMD/native decode (Rust `parquet` over JNI).
+6. Off-heap buffers.
+7. F3.
+8. Mixed resolution per day.
+9. Weekly compaction of coarse resolutions.
+10. Row-range result cache.
+11. Metadata queries (O-12).
+12. Planner-level time slicing (L2).
+
+---
+
+## Appendix A: Cortex Reference Facts
+
+Paths relative to `/Users/vishr/projects/oss/cortex/vendor/github.com/prometheus-community/parquet-common/`.
+
+**Write path**
+- Defaults (`convert/convert.go:45-59`): row group 1e6 rows; 8h columns; sort and bloom on `__name__`;
+  256 KiB page buffer; max columns 65534.
+- Schema (`schema/schema_builder.go:99-117`):
+  - `l_*` OPTIONAL RLE_DICTIONARY;
+  - `s_col_indexes` DELTA_BYTE_ARRAY;
+  - `s_series_hash`;
+  - `s_data_*` DELTA_LENGTH_BYTE_ARRAY, with an inclusive loop that gives 4 columns per 24h.
+- zstd by default (`schema/schema.go:51-55`); `SkipPageBounds` on hash, col-index and data columns.
+- Footer KV: `minT`, `maxT`, `data_col_duration_ms` only (`schema_builder.go:41-55`).
+- Sorting happens in memory before the writer (`convert.go:547-554, 882-942`).
+- Label columns are computed up front from the TSDB index; `shardSeries` cuts on row or column limits
+  (`convert.go:477-528, 724-847`).
+- Chunks are fully re-encoded per window (`schema/encoder.go:55-222`).
+
+**Read path**
+- Opening a file: HEAD, then a 100 KiB optimistic tail, then the page index; bloom filters skipped
+  (`storage/parquet_shard.go:158`; `pkg/querier/parquet_queryable.go:269-271`).
+- Two-pass constraint evaluation (`search/constraint.go`).
+- Materialization: `s_col_indexes` decides the columns to read; 10 KiB coalescing; whole results held in
+  memory (`search/materialize.go`; `queryable/parquet_queryable.go:448-473`).
+- Limits are checked before IO, but filter IO is not charged; all default to 0 (`search/limits.go`).
+- Caches: shard LRU 512 / 24h; 16 KB subrange caches; row-range cache off by default; bucket index 15m.
+- Query-shard (vertical sharding) matchers drop series *after* labels are materialized
+  (`search/materialize.go:179-240`; `pkg/querier/parquet_queryable.go:678-688`).
+
+## Appendix B: FiloDB Reference Facts
+
+**Downsampled shard and store**
+- `core/.../downsample/DownsampledTimeSeriesShard.scala`:
+  - constructor :56-65; Lucene :96;
+  - bootstrap/refresh :186-317; lookup :333-374; scan :391-441;
+  - limits :460-510; resolution :512-524; `makePagedPartition` :526-536.
+- `core/.../downsample/DownsampledTimeSeriesStore.scala:41-76`.
+- `cassandra/.../CassandraTSStoreFactory.scala:29-36`.
+
+**Index, lookup and chunk interfaces**
+- `core/.../memstore/PartKeyIndex.scala:61-463`.
+- `core/.../memstore/TimeSeriesShard.scala:228-236` (`PartLookupResult`).
+- `coordinator/.../ProtoConverters.scala:744-768`.
+- `core/.../store/ChunkSource.scala:60-65, 163-232`.
+- `PagedReadablePartition.scala:30-87`.
+- `ChunkSetInfo.scala:137-156`; `store/package.scala:112-116`.
+
+**Sharding and hashing**
+- `coordinator/.../ShardMapper.scala:93-131`: `queryShards`, `ingestionShard`.
+- `core/.../binaryrecord2/RecordBuilder.scala:259-296` (`sortAndComputeHashes`,
+  `combineHashExcluding`), `:308-357` (`shardKeyHash`, `partitionKeyHash` with target schema).
+- `gateway/.../conversion/InputRecord.scala:667-668`.
+- `coordinator/.../queryplanner/SingleClusterPlanner.scala:416` (target-schema single shard).
+- `core/.../SpreadProvider.scala:9`.
+
+**Schemas:** `core/src/main/resources/filodb-defaults.conf:179-205` (partition), `:226-462` (data;
+ds-gauge :450-454), `:881-905` (downsample store).
+
+**Spark**
+- `spark-jobs/.../chunk/DownsamplerMain.scala`: seams :42-89, :296-316; window :197-208.
+- `BatchDownsampler.scala:204-355, 402-465`.
+- `CassandraColumnStore.scala:262-293, 500-540`.
