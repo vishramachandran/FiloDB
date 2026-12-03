@@ -1,0 +1,6 @@
+flowchart LR
+  C[CURRENT<br/>day=D] --> M[manifest.pb.zst<br/>ws sections → ns entries]
+  M -->|entry: paths, row ranges,<br/>stats, target schema,<br/>offsets into tail pack| T[tails.bin<br/>ws-ordered metadata tails]
+  T -->|footer + column index +<br/>offset index + bloom| F1[labels tail]
+  T --> F2[chunks.1m tail]
+  T --> F3[chunks.5m tail]

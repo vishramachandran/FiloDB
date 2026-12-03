@@ -55,6 +55,8 @@ flowchart LR
   P[Planner<br/>LongTimeRangePlanner + DS planner] -->|2^s leaves per query,<br/>each a bucket range| DS
 ```
 
+![1. Summary (rendered)](objectstore-downsample-parquet-diagrams/01-summary.svg)
+
 - **Writer.** A daily Spark job reads one UTC day of raw data from Cassandra. It:
   1. scans the ingestion-time index for part keys;
   2. computes each series' **`partitionKeyHash`** (target-schema-aware) and **`shardKeyHash`**, plus a
@@ -149,6 +151,8 @@ flowchart LR
   SH -->|per-series readRawPartitions<br/>parallelism 30| DSC
 ```
 
+![4. Background: Today's Downsample Path (rendered)](objectstore-downsample-parquet-diagrams/02-background-today-s-downsample-path.svg)
+
 Facts that shape this design (citations in Appendix B):
 - **Index and lookup.**
   - `DownsampledTimeSeriesShard` hard-codes `PartKeyLuceneIndex`.
@@ -174,7 +178,7 @@ Facts that shape this design (citations in Appendix B):
 
 ---
 
-## 5. Background: Cortex Parquet Design
+## 5. Prior Work: Cortex Parquet Design
 
 ```
 <tenant>/<blockULID>/  0.labels.parquet  0.chunks.parquet  parquet-converter-mark.json
@@ -185,9 +189,28 @@ query:   per block → per row group (parallel) → prefilter on page index → 
          materialize labels for matched rows → read only overlapping s_data_N pages (10 KiB coalescing)
 ```
 
-Cortex divides query work by time (query-frontend split by interval) and optionally by series hash
-("vertical sharding"). In vertical sharding each shard still reads all label pages and filters series
-*after* materializing them. Our hash-bucket sort pushes that filter into the layout (§7, X16).
+**Cortex parallel query execution.** The query frontend parallelizes in two independent ways, and
+`dynamic_query_splits` can combine them under a cap on total pieces (`max_shards_per_query`):
+
+| Mechanism | Config (default) | How a piece selects data | Citation |
+|---|---|---|---|
+| Split by time | `split_queries_by_interval` (`0s`, off; docs recommend multiples of 24h) | Each piece covers one interval, typically one daily block | `pkg/querier/tripperware/queryrange/query_range_middlewares.go:41` |
+| Split by hash ("vertical sharding") | `query_vertical_shard_size` (`0`, off; **experimental**). Only queries the analyzer marks shardable (aggregations with `by`/`without`). | A series belongs to shard *i* if `xxhash(grouping labels of the query) % N == i` | `pkg/util/validation/limits.go:201`, `pkg/querier/tripperware/shard_by.go:40-108`, Thanos `storepb/shard_info.go:39-56` |
+
+- **The vertical-sharding hash depends on the query's grouping labels.** The frontend merges shard results
+  by concatenating them, so every series of a `sum by (job)` group must land in the same shard. A
+  per-query hash can't be built into the file layout.
+- **In the Parquet path, the shard filter runs after label materialization.** The querier strips the
+  shard matcher (`pkg/querier/parquet_queryable.go:495`) and applies it as a
+  `MaterializedLabelsFilter` (`:670-688`).
+- **So each of N vertical shards repeats the whole label phase** (filter plus label materialization of
+  every matched series), then keeps 1/N of the series. Rows are sorted by labels rather than by hash, so
+  a shard's series are scattered across the metric's chunk pages, and each shard fetches nearly all of
+  them.
+
+FiloDB merges partial aggregates from every leaf (its existing map-reduce aggregation), so any fixed
+partitioning is correct. That lets it fix the hash at write time and sort on it, which keeps each
+shard's slice contiguous (§7, X16).
 
 ---
 
@@ -210,7 +233,7 @@ Cortex divides query work by time (query-frontend split by interval) and optiona
 | X13 | Whole shard result in memory | Streaming per series, bounded budget | Memory |
 | X14 | Stateless queriers | Shard ownership for cache affinity, but **any pod can serve any range** | Locality plus elasticity |
 | X15 | Schema computed from the TSDB index | Computed from **part keys** (stats pass) before any chunk is read | Same principle |
-| X16 | Vertical sharding filters series after reading labels | **Hash bucket in the sort key**: each shard reads only its contiguous slice of label *and* chunk pages | 1/N label IO per shard; coalesced chunk reads |
+| X16 | Vertical sharding (experimental, off by default): a per-query hash of grouping labels, applied after label materialization, so every shard repeats the label phase and reads scattered chunk pages | **Fixed write-time hash bucket in the sort key**: each shard reads only its contiguous slice of label *and* chunk pages. Partial aggregates merge across leaves, so no query-dependent hash is needed. | ~1/N label IO and 1× chunk bytes per query, vs N× in Cortex (§18.5) |
 
 ---
 
@@ -300,6 +323,8 @@ flowchart TB
     SQ --> SL1["leaf 1: buckets 128-255<br/>runs on shard 16 + (skHash mod 16)"]
   end
 ```
+
+![7.4 Per-tenant fan-out (DS spread) and leaf routing (rendered)](objectstore-downsample-parquet-diagrams/03-per-tenant-fan-out-ds-spread-and-leaf-routing.svg)
 
 - **Small tenants issue fewer leaves, so fewer GETs.** A 50-series metric doesn't cost 32 GETs per day.
 - **Placement within the range depends on `skHash`.** Different tenants and metrics with small fan-out
@@ -398,6 +423,8 @@ flowchart LR
   T --> F3[chunks.5m tail]
 ```
 
+![8.3 Manifest and tail pack (per day) (rendered)](objectstore-downsample-parquet-diagrams/04-manifest-and-tail-pack-per-day.svg)
+
 ```protobuf
 message NsEntry {
   string ws = 1; string ns = 2; uint32 part = 3; bool packed = 4;
@@ -439,6 +466,8 @@ sequenceDiagram
   R->>S3: on change: GET manifest + tail pack, swap day atomically
   Note over R: queries pin the generation they saw;<br/>G_old deleted after the GC grace period
 ```
+
+![8.4 Commit protocol (atomic per day) (rendered)](objectstore-downsample-parquet-diagrams/05-commit-protocol-atomic-per-day.svg)
 
 S3 has strong read-after-write consistency, so `CURRENT` flips atomically. Cache keys include the
 generation.
@@ -622,6 +651,8 @@ flowchart TB
   S1 --> S2 --> S3s --> S4 --> S5
 ```
 
+![10.1 Pipeline (rendered)](objectstore-downsample-parquet-diagrams/06-pipeline.svg)
+
 Only part keys (~0.2–1 KB each) are shuffled. Raw chunks are read once, by the task that writes them.
 
 ### 10.2 Stage 1: index scan
@@ -721,6 +752,8 @@ classDiagram
   DownsamplePartKeyIndexReader <|.. ObjectStorePartKeyIndex
 ```
 
+![11.1 Interface (D10) (rendered)](objectstore-downsample-parquet-diagrams/07-interface-d10.svg)
+
 `ChunkSource.lookupPartitionsAsync` is added with a default that wraps the sync method.
 `MultiSchemaPartitionsExec` and the metadata plans switch to it.
 
@@ -744,6 +777,8 @@ sequenceDiagram
     Pod->>S3: on change: GET manifest + tail pack, swap day atomically
   end
 ```
+
+![11.2 Bootstrap and refresh (D15) (rendered)](objectstore-downsample-parquet-diagrams/08-bootstrap-and-refresh-d15.svg)
 
 - Every pod caches **all** days' manifests and tail packs, because every file holds every bucket. That's
   about 366 GETs per pod per bootstrap, and a few GB on disk (§18.3).
@@ -779,6 +814,8 @@ sequenceDiagram
   CS->>S3: GET ranges (bounded in-flight)
   CS-->>QE: PagedReadablePartition per series (all days)
 ```
+
+![11.3 Query flow (one leaf) (rendered)](objectstore-downsample-parquet-diagrams/09-query-flow-one-leaf.svg)
 
 ### 11.4 Filter evaluation per (day, file)
 
@@ -926,6 +963,8 @@ classDiagram
   DownsampledTimeSeriesStore o-- DownsampledShardBase
 ```
 
+![13. ObjectStoreDownsampledTimeSeriesShard and Code Sharing (rendered)](objectstore-downsample-parquet-diagrams/10-objectstoredownsampledtimeseriesshard-and-code-sha.svg)
+
 | Responsibility | Base | Cassandra | Object store |
 |---|---|---|---|
 | Readiness, resolution choice, stats, limit policy, `makePagedPartition` | ✓ | | |
@@ -1015,6 +1054,8 @@ gantt
   section Decommission
   Stop Cassandra DS job + cluster      :milestone, 2027-09-05, 0d
 ```
+
+![16. Migration: Dual-Write Validation (rendered)](objectstore-downsample-parquet-diagrams/11-migration-dual-write-validation.svg)
 
 1. **Shadow write.**
    - Both jobs run (about 2× raw Cassandra read load; stagger start times).
@@ -1108,31 +1149,85 @@ GET/s; ~0.9k used).
 - If long-range GET cost dominates in production, set `windows."5m".count = 1` for the coarse resolution
   only. Long-range queries use it anyway, so this is a config change for new days.
 
-### 18.5 Comparison with Cortex (same tenant and QPS)
+### 18.5 Comparison with Cortex (same tenant, same parallelism)
 
-The Cortex numbers are modelled from its code: one 24h block per day, one Parquet shard, one column per
-label name, and memcached subrange caches (Appendix A).
+**Model.**
+- **Query:** one metric in one namespace, about 2k matching series, full-day coverage.
+- **Cortex:** one 24h block per day with one Parquet shard, one column per label name, memcached subrange
+  caches, shard-handle cache warm (Appendix A). FiloDB uses the layout in this doc.
+- **Source:** the numbers are modelled from both code bases, not measured.
 
-| Scenario | Cortex (cold memcached) | Cortex (warm, repeat loads) | **FiloDB (N = 32, combined)** | FiloDB, small tenant s = 2 |
+**What drives request count: independent readers per day file.**
+
+```
+one day file, metric = http_requests (rows contiguous in both systems)
+
+Cortex, time split only         1 reader  ─────────────────────────────── reads whole run, label phase once
+Cortex, vertical × N            N readers, each: full label phase + nearly all chunk pages (series scattered)
+FiloDB, N leaves                N readers, each: its contiguous 1/N slice (labels and chunks)
+```
+
+**Per-reader cost for one day file**
+
+| Phase | Cortex reader | FiloDB leaf |
+|---|---|---|
+| Label filter | ~2–12 requests (typ. ~4); 1 per constraint per row group, ≤ 3 sub-requests each | 0 warm (local disk cache), 1–3 cold, on its slice only |
+| Label materialization | ~16–90 (typ. ~30); one read per label column present in matched series | included above (`s_col_indexes` limits the columns read) |
+| Chunks | ~3–36 (typ. ~8); 3–4 data columns × 1–3 coalesced ranges | 3: one per window column, contiguous slice |
+| **Total** | **~42 typical** | **3 warm / 4–6 cold** |
+
+Cortex's chunk count barely changes under vertical sharding: a shard touches nearly every page of the run,
+and adjacent pages coalesce. The *bytes*, however, are about N× the unsharded read.
+
+**Requests per day file, and bytes, at the same parallelism (cold caches)**
+
+| Readers per day file | Cortex requests | FiloDB requests | Cortex chunk bytes | FiloDB chunk bytes |
 |---|---|---|---|---|
-| GETs per 7-day query | ~175–1k, typ. ~300 | ≈ 0 | **~670–750** | ~85–95 |
-| GETs per 30-day query | ~750–4.2k, typ. ~1.4k | ≈ 0 | **~2.9k–3k** | ~360–380 |
-| Peak 10 QPS × 30-day, GET/s (distinct) | ~14k | n/a | **~29k–30k** | ~3.6k–3.8k |
-| Peak, same dashboard, many users | ~1.4k (first load) | ≈ 0 | **~3k** (single-flight) | small |
-| Label-phase GETs (cold) | ~30 per block (one per label column) | ≈ 0 | **low**: 1/N slice, local cache | low |
+| 1 (Cortex time split only; FiloDB with fan-out 1) | ~42 | ~4–6 | 1× | 1× |
+| 8 | ~340 (~100 if memcached shares label pages across shards) | ~24–48 | ~8× | 1× |
+| 32 | ~1.35k (~290 with shared label pages) | ~100–190 (~96 warm) | ~32× | 1× |
+
+**At equal parallelism FiloDB issues about 7–14× fewer requests and reads about N× fewer chunk bytes.**
+The "shared label pages" figures are a lower bound for Cortex. Vertical shards run concurrently on
+different queriers, and the caching bucket doesn't collapse concurrent misses, so most shards miss
+together on a cold cache.
+
+**Whole-query totals**
+
+| Query | Cortex, time split only (1 reader per day) | Cortex, vertical × 32 (cold / shared labels) | **FiloDB, 32 leaves (D23 default; warm / cold labels)** | FiloDB, 8 leaves | FiloDB, small tenant s = 2 (4 leaves) |
+|---|---|---|---|---|---|
+| 7 days | ~300 | ~9.4k / ~2k | **~670 / ~1.3k** | ~170 / ~340 | ~85–95 |
+| 30 days | ~1.3k | ~40k / ~8.7k | **~2.9k / ~5.8k** | ~720 / ~1.4k | ~360–380 |
+| Peak 10 QPS × 30-day, distinct dashboards (GET/s) | ~13k | ~400k / ~87k | **~29k / ~58k** | ~7k / ~14k | ~3.6k |
+| Peak, same dashboard, many users | ~1.3k first load, then ≈ 0 (memcached) | first load as above, then ≈ 0 | ~3k (single-flight) | ~0.7k | small |
+
+**Why Cortex time-split-only uses fewer requests than FiloDB's default**
+- **Long ranges.** Cortex time splitting puts exactly one reader on each day file and gets its
+  parallelism *across days*: a 30-day query becomes 30 queriers. FiloDB's default (32 leaves, full
+  fan-out) puts 32 readers on *every* day file and gets its parallelism *across buckets*. The two have
+  similar total parallelism for a 30-day query, but FiloDB pays ~32× the readers per day file. That
+  explains the ~2× gap in requests, despite FiloDB's ~7× cheaper per-reader cost.
+- **Short ranges.** For a 1-day query, Cortex time splitting gives 1 reader and no parallelism. FiloDB
+  gives 32-way parallelism at ~100 requests. Matching that parallelism in Cortex needs vertical sharding,
+  which costs ~1.35k requests and ~32× the chunk bytes.
 
 **Takeaways**
-- **Chunk-phase GETs scale the same way in both systems.** Cortex also reads one range per data column
-  per block (3–4 per day). Its typical ~1.4k for 30 days assumes its matched series fit in a few ranges
-  per column, because one reader covers the whole tenant-day.
-- **At full fan-out FiloDB issues about 2× Cortex's cold GETs for long ranges.** Each of the 32 leaves
-  pays one range per window. In return, a query gets 32-way parallelism, and label-phase GETs are near
-  zero (local cache, 1/N slices), where Cortex pays ~30 per block cold.
-- **For small tenants FiloDB issues fewer GETs than Cortex**, using per-tenant fan-out overrides.
-- **Knobs if GET cost matters:** a smaller N, fewer windows for the coarse resolution (§18.4), or
-  fan-out overrides. All are config-only. Cortex still wins on repeated loads (shared memcached); the
-  single-flight cache covers bursts of the same dashboard, and a persistent chunk cache remains an
-  option (O-8).
+1. **At the same degree of parallelism FiloDB is more efficient**, in requests (~7–14×) and in bytes (~N×
+   chunk bytes, ~N× label bytes). The contiguous slice from the write-time hash bucket is what removes
+   the repeated label phase and the scattered chunk reads.
+2. **Cortex issues fewer requests only when it parallelizes across time** with one reader per day.
+   That's the right shape for long ranges and gives little parallelism for short ones.
+3. **Cortex wins on repeated loads** through shared memcached caches. FiloDB's single-flight cache covers
+   bursts of the same dashboard; a persistent chunk cache remains an option (O-8).
+4. **Knob to match Cortex on long ranges: range-aware fan-out** (optional, evaluate in P6). Choose leaves
+   per query from its range, e.g. `leaves = clamp(nextPow2(N / days), minLeaves, N)`:
+   - a 1-day query gets 32 leaves;
+   - a 7-day query gets 8 leaves (~170 requests warm);
+   - a 30-day query gets `minLeaves` (e.g. 4, ~360 requests).
+
+   Parallelism then comes from per-day IO inside each leaf (`day-parallelism`), like Cortex's time split,
+   at a fraction of Cortex's requests. It is config-only and composes with the per-tenant overrides
+   (D23 stays the default until measured; O-16).
 
 ---
 
@@ -1229,6 +1324,8 @@ flowchart LR
   P5 --> P6
 ```
 
+![20. Implementation Plan and Testing (rendered)](objectstore-downsample-parquet-diagrams/12-implementation-plan-and-testing.svg)
+
 **P0 – Interfaces and hashing** (no behavior change)
 - `DownsamplePartKeyIndexReader` plus the Lucene adapter.
 - `lookupPartitionsAsync`.
@@ -1313,6 +1410,7 @@ written days. Tune N, the per-resolution window counts, fan-out overrides and th
 | O-13 | How the raw cluster handles a target-schema change within a query range today; reuse it for §7.5 | Verify |
 | O-14 | Audit the planner and coordinator for assumptions that DS `numShards` == raw `numShards` | P5 |
 | O-15 | Is `fmix32(partitionKeyHash)` bucket distribution uniform on real data? Check with the bucket-size histogram. | P2 validation |
+| O-16 | Range-aware fan-out (fewer leaves for long ranges, §18.5): adopt after measuring latency vs request count in P6? | Evaluate in P6 |
 
 ### Deferred
 1. **Cross-DC repair** (D14). Either dedupe both DCs' raw data then downsample once, or merge regions'
@@ -1333,7 +1431,7 @@ written days. Tune N, the per-resolution window counts, fan-out overrides and th
 
 ## Appendix A: Cortex Reference Facts
 
-Paths relative to `/Users/vishr/projects/oss/cortex/vendor/github.com/prometheus-community/parquet-common/`.
+Paths relative to `cortex/vendor/github.com/prometheus-community/parquet-common/`.
 
 **Write path**
 - Defaults (`convert/convert.go:45-59`): row group 1e6 rows; 8h columns; sort and bloom on `__name__`;
@@ -1358,6 +1456,10 @@ Paths relative to `/Users/vishr/projects/oss/cortex/vendor/github.com/prometheus
   memory (`search/materialize.go`; `queryable/parquet_queryable.go:448-473`).
 - Limits are checked before IO, but filter IO is not charged; all default to 0 (`search/limits.go`).
 - Caches: shard LRU 512 / 24h; 16 KB subrange caches; row-range cache off by default; bucket index 15m.
+- Parallel execution: `split_queries_by_interval` (default off; `pkg/querier/tripperware/queryrange/query_range_middlewares.go:41`)
+  and experimental `query_vertical_shard_size` (default 0; `pkg/util/validation/limits.go:201`,
+  `pkg/querier/tripperware/shard_by.go:40-108`). The shard hash is `xxhash(grouping labels) % N`
+  (Thanos `storepb/shard_info.go:39-56`).
 - Query-shard (vertical sharding) matchers drop series *after* labels are materialized
   (`search/materialize.go:179-240`; `pkg/querier/parquet_queryable.go:678-688`).
 

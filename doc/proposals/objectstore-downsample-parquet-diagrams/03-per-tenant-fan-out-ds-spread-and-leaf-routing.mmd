@@ -1,0 +1,10 @@
+flowchart TB
+  subgraph Large["Large tenant: s = 5 → 32 leaves"]
+    LQ[query] --> LL0[leaf 0: buckets 0-7 → shard 0]
+    LQ --> LL1[leaf 1: buckets 8-15 → shard 1]
+    LQ --> LL31[... leaf 31: buckets 248-255 → shard 31]
+  end
+  subgraph Small["Small tenant: s = 1 → 2 leaves"]
+    SQ[query] --> SL0["leaf 0: buckets 0-127<br/>runs on shard (skHash mod 16)"]
+    SQ --> SL1["leaf 1: buckets 128-255<br/>runs on shard 16 + (skHash mod 16)"]
+  end

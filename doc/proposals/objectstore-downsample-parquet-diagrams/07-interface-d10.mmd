@@ -1,0 +1,18 @@
+classDiagram
+  class DownsamplePartKeyIndexReader {
+    <<trait>>
+    +lookup(filters, start, end, bucketRange, limits, qs) Task~IndexLookupResult~
+    +labelNames(...) Task~Seq~
+    +labelValues(...) Task~Seq~
+    +partKeys(...) Task~Seq~
+    +readyState IndexReadyState
+  }
+  class LuceneDownsampleIndexAdapter
+  class ObjectStorePartKeyIndex {
+    -DayManifestCache manifests
+    -TailCache tails
+    -LabelBlockCache labelBlocks
+    -ObjectStoreClient client
+  }
+  DownsamplePartKeyIndexReader <|.. LuceneDownsampleIndexAdapter
+  DownsamplePartKeyIndexReader <|.. ObjectStorePartKeyIndex

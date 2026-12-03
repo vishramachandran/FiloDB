@@ -1,0 +1,22 @@
+flowchart TB
+  subgraph S1["Stage 1 - index scan (map, per token split)"]
+    A1[scan ingestion_time_index<br/>for day D] --> A2[distinct part keys]
+    A2 --> A3[decode labels, schema, ws, ns, metric<br/>partHash, skHash with target schema of D<br/>bucket = fmix32 partHash top B bits<br/>allow/block + per-series guardrails]
+  end
+  subgraph S2["Stage 2 - plan (reduce on part keys only)"]
+    B1[group by ws, ns:<br/>series count, label-name counts,<br/>schemas, metric distribution] --> B2[file plan: own vs packed per ws,<br/>spill parts at metric boundaries,<br/>top-X labels, bloom columns,<br/>rows per row group]
+  end
+  subgraph S3s["Stage 3 - shuffle + sort part keys (small)"]
+    C1[repartitionAndSortWithinPartitions<br/>by fileKey, then ws, ns, metric, bucket, labels]
+  end
+  subgraph S4["Stage 4 - read, downsample, write (per task, sorted order)"]
+    D1[next block of sorted part keys] --> D2[token-aware IN batches<br/>read raw chunks for day D]
+    D2 --> D3[downsample all resolutions<br/>cut chunks at window boundaries]
+    D3 --> D4[append in sorted order to aligned writers:<br/>labels + chunks per res]
+    D4 --> D1
+    D4 --> D5[close file set → local disk → multipart upload<br/>return tail bytes + stats]
+  end
+  subgraph S5["Stage 5 - commit (driver)"]
+    E1[manifest + tail pack] --> E2[_SUCCESS] --> E3[CURRENT swap]
+  end
+  S1 --> S2 --> S3s --> S4 --> S5
