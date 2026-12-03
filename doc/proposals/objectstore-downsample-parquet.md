@@ -1,13 +1,12 @@
 # Proposal: Object Store (S3 / Parquet) Backed Downsample Store
 
-- Status: Draft v3.2 (incorporates review rounds 1–5; all pending decisions resolved)
+- Status: Draft for review
 - Date: 2026-12-03
 - Scope: downsampled data only. Raw data in the object store, cross-DC repair and metadata queries are
   later iterations (§21).
 
 ## Table of Contents
 
-0. [Changes Since v2](#0-changes-since-v2)
 1. [Summary](#1-summary)
 2. [Goals, Non-Goals, Guardrails](#2-goals-non-goals-guardrails)
 3. [Decision Log](#3-decision-log)
@@ -28,45 +27,9 @@
 18. [Capacity Model and Comparison With Cortex](#18-capacity-model-and-comparison-with-cortex)
 19. [Configuration](#19-configuration)
 20. [Implementation Plan and Testing](#20-implementation-plan-and-testing)
-21. [Opens, Pending Decisions, Deferred Work](#21-opens-pending-decisions-deferred-work)
+21. [Opens and Deferred Work](#21-opens-and-deferred-work)
 22. [Appendix A: Cortex Reference Facts](#appendix-a-cortex-reference-facts)
 23. [Appendix B: FiloDB Reference Facts](#appendix-b-filodb-reference-facts)
-
----
-
-## 0. Changes Since v2
-
-### v3.2 (review round 5)
-
-- **Window default reverted from 4 to 3** (8h windows: 00–08, 08–16, 16–24 UTC). D22 updated; GET
-  counts in §18 recomputed (a full-day read touches 3 column chunks).
-
-### v3.1 (review round 4: pending decisions resolved)
-
-| Decision | Resolution | Doc impact |
-|---|---|---|
-| PD-1 | N = 32 query shards, B = 8 bucket bits | §7.6, §19 |
-| PD-2 | Overflow column is a Parquet `MAP<string,string>` | §9.1 |
-| PD-3 | **All FiloDB chunk columns in one Parquet column** (combined cell) per window | §9.2. Per-column cells are dropped from v1. |
-| PD-4 | Uncompressed by default; zstd as an option | §9.2, §19 |
-| PD-5 | 4 windows per day (6h each), aligned with Cortex's 4 data columns. **Reverted to 3 (8h) in v3.2.** | §9.3, §18 |
-| PD-6 | Fan out to all shards by default; smaller fan-out only through per-tenant overrides | §7.4, §19 |
-
-### v3 (review round 3)
-
-| Area | v2 | v3 |
-|---|---|---|
-| Sharding | Object-store shard == raw ingestion shard (256). Files per ingestion shard. | **Query shards decoupled from ingestion shards.** The downsample cluster has its own shard count N (default 32), and work is divided by **hash bucket ranges**. No shard number is stored in the data (§7). |
-| Hash columns | `s_part_hash` | **`s_part_hash`** (target-schema-aware `partitionKeyHash`), **`s_shard_key_hash`**, and **`s_bucket`** (derived from `s_part_hash`, stored for fast range lookup) (§9.1) |
-| Sort key | `(ws, ns, metric, shard, …)` | **`(ws, ns, metric, bucket, canonicalLabels)`**. Each query shard's rows form one contiguous range inside every metric run (§7.2). |
-| File granularity | Per (day, ingestion shard, ws, ns), packed per ws | **Per (day, ws, ns)**, packed per ws only for small namespaces. About 250× fewer objects (§8, §18). |
-| Manifests / tail packs | Per (day, shard) | **Per day** (one per cell), with a section per ws (§8.3) |
-| Fan-out | Every query goes to all shards | **Per-tenant DS spread**: a query uses 2^s leaves, each covering a contiguous bucket range. `shardKeyHash` picks the executing pod (§7.4). |
-| Target schema | Implicit | Single-leaf routing through the bucket; the target schema is **recorded per (ws, ns, day)**; a target-schema change inside a query's range is handled by a time split plus stitch (§7.5) |
-| Chunk cells | One column per (value column × window) | **Combined cell** per window (one GET per window); decided in v3.1 (D20) |
-| PD-1 (shard-group / multi-shard leaf / fetch coalescer) | Pending | **Removed.** Superseded by hash-bucket query sharding. |
-| Decision D9 | Ingestion shard == object-store shard | **Reversed** (D9′). The ingestion shard is still derivable from the stored hashes. |
-| Capacity | Per-shard layout | Recomputed for N = 32, including the Cortex comparison (§18) |
 
 ---
 
@@ -155,7 +118,7 @@ flowchart LR
 | D6 | Dual-write validation, then cutover | Decided |
 | D7 | Job runs once a day | Decided |
 | D8 | Time windows configurable per resolution; code not coupled to the count | Decided |
-| D9′ | **Query shards are decoupled from ingestion shards.** Work is divided by `partitionKeyHash` buckets, and both hashes are stored. (Replaces v2 D9.) | Decided |
+| D9 | **Query shards are decoupled from ingestion shards.** Work is divided by `partitionKeyHash` buckets, and both hashes are stored. | Decided |
 | D10 | `DownsamplePartKeyIndexReader` async read-only trait | Decided |
 | D11 | Abstract base class for the downsample shard | Decided |
 | D12 | Long-range: per-day IO parallelism in v1; planner time-slicing later | Decided |
@@ -164,12 +127,13 @@ flowchart LR
 | D15 | All metadata tails cached on local disk | Decided |
 | D16 | Sort key `(ws, ns, metric, bucket, canonicalLabels)`; `bucket = fmix32(partitionKeyHash) >>> (32−B)` | Decided |
 | D17 | Leaf execution pod chosen by `shardKeyHash` within the leaf's shard range; per-tenant DS spread | Decided |
-| D18 (was PD-1) | Query shard count **N = 32**; bucket bits **B = 8** (max 256 query shards without a rewrite) | Decided |
-| D19 (was PD-2) | Overflow column physical type: **Parquet `MAP<string,string>`** | Decided |
-| D20 (was PD-3) | **Combined cell**: all FiloDB chunk columns of a series (info + every vector) in **one Parquet column per window** | Decided |
-| D21 (was PD-4) | Chunk data **uncompressed by default**; `zstd` selectable per dataset | Decided |
-| D22 (was PD-5) | **3 windows per day (8h) by default**, configurable per resolution (any divisor of 24h) | Decided (v3.2; was 4 in v3.1) |
-| D23 (was PD-6) | **Full fan-out by default** (`ds-spread = log2(N)`); per-tenant overrides for smaller fan-out | Decided |
+| D18 | Query shard count **N = 32**; bucket bits **B = 8** (max 256 query shards without a rewrite) | Decided |
+| D19 | Overflow column physical type: **Parquet `MAP<string,string>`** | Decided |
+| D20 | **Combined cell**: all FiloDB chunk columns of a series (info + every vector) in **one Parquet column per window** | Decided |
+| D21 | Chunk data **uncompressed by default**; `zstd` selectable per dataset | Decided |
+| D22 | **3 windows per day (8h) by default**, configurable per resolution (any divisor of 24h) | Decided |
+| D23 | **Full fan-out by default** (`ds-spread = log2(N)`); per-tenant overrides for smaller fan-out | Decided |
+
 ---
 
 ## 4. Background: Today's Downsample Path
@@ -229,7 +193,7 @@ Cortex divides query work by time (query-frontend split by interval) and optiona
 
 ## 6. Deviations From Cortex
 
-| # | Cortex | FiloDB v3 | Why |
+| # | Cortex | FiloDB | Why |
 |---|---|---|---|
 | X1 | Files per tenant block | Files per (day, ws, ns); small namespaces packed per ws | ws/ns pruning by path and manifest; delete by prefix |
 | X2 | One column per label name | Standard + **top X** (100) + `always-columnar` + **overflow map** | Bounded footers; no series dropped |
@@ -337,8 +301,7 @@ flowchart TB
   end
 ```
 
-- **Small tenants issue fewer leaves, so fewer GETs.** A 50-series metric no longer costs 32 GETs per
-  day.
+- **Small tenants issue fewer leaves, so fewer GETs.** A 50-series metric doesn't cost 32 GETs per day.
 - **Placement within the range depends on `skHash`.** Different tenants and metrics with small fan-out
   then land on different pods rather than piling onto shard 0's pod. The pod still owns part of the
   range, so its caches stay useful.
@@ -590,7 +553,7 @@ counts mix transparently.
 (_ws_, _ns_, _metric_, bucket, canonicalLabelBytes)      // unsigned byte compare
 ```
 - It is total and deterministic.
-- Secondary sort labels are **removed**. They would fragment each shard's slice into one range per
+- There are **no secondary sort labels**. They would fragment each shard's slice into one range per
   label value.
 - Within a bucket, rows stay in label order, which keeps compression and dictionary locality.
 - The order is stable across days for a series as long as its `partHash` is stable. A target-schema
@@ -1044,8 +1007,8 @@ gantt
   Existing 6h Cassandra DS jobs        :active, w1, 2027-01-01, 240d
   New daily S3 job                     :w2, 2027-01-01, 365d
   section Validation
-  Offline file validator (Spark)       :v1, 2027-01-08, 30d
-  Shadow queries (sampled, compare)    :v2, 2027-01-20, 45d
+  Offline file validator (Spark)       :fv, 2027-01-08, 30d
+  Shadow queries (sampled, compare)    :sq, 2027-01-20, 45d
   section Routing
   S3 serves days >= cutover-from       :r1, 2027-03-06, 300d
   Cassandra DS serves days < cutover-from (ages out) :r2, 2027-03-06, 183d
@@ -1103,8 +1066,7 @@ small `s_bucket` and metric pages it needs to locate them.
 
 | Layout | Labels files per day | Objects per day (cell) | Objects at 183 days |
 |---|---|---|---|
-| v2 (per ingestion shard, packed per ws) | ~80 × 256 | ~61k | ~11M |
-| **v3 (per ws/ns, packed small)** | ~200 (≈ 150 own + 50 packed) | **~600** + 3 manifest objects | **~110k** |
+| **Per (day, ws, ns), small namespaces packed per ws** | ~200 (≈ 150 own + 50 packed) | **~600** + 3 manifest objects | **~110k** |
 
 ### 18.3 Metadata on every pod
 
@@ -1151,13 +1113,13 @@ GET/s; ~0.9k used).
 The Cortex numbers are modelled from its code: one 24h block per day, one Parquet shard, one column per
 label name, and memcached subrange caches (Appendix A).
 
-| Scenario | Cortex (cold memcached) | Cortex (warm, repeat loads) | FiloDB v2 (per ingestion shard) | **FiloDB v3 (N = 32, combined)** | FiloDB v3, small tenant s = 2 |
-|---|---|---|---|---|---|
-| GETs per 7-day query | ~175–1k, typ. ~300 | ≈ 0 | ~1.8k–3.6k | **~670–750** | ~85–95 |
-| GETs per 30-day query | ~750–4.2k, typ. ~1.4k | ≈ 0 | ~7.7k–11.5k | **~2.9k–3k** | ~360–380 |
-| Peak 10 QPS × 30-day, GET/s (distinct) | ~14k | n/a | ~77k–115k | **~29k–30k** | ~3.6k–3.8k |
-| Peak, same dashboard, many users | ~1.4k (first load) | ≈ 0 | — | **~3k** (single-flight) | small |
-| Label-phase GETs (cold) | ~30 per block (one per label column) | ≈ 0 | low (local cache) | **low**: 1/N slice, local cache | low |
+| Scenario | Cortex (cold memcached) | Cortex (warm, repeat loads) | **FiloDB (N = 32, combined)** | FiloDB, small tenant s = 2 |
+|---|---|---|---|---|
+| GETs per 7-day query | ~175–1k, typ. ~300 | ≈ 0 | **~670–750** | ~85–95 |
+| GETs per 30-day query | ~750–4.2k, typ. ~1.4k | ≈ 0 | **~2.9k–3k** | ~360–380 |
+| Peak 10 QPS × 30-day, GET/s (distinct) | ~14k | n/a | **~29k–30k** | ~3.6k–3.8k |
+| Peak, same dashboard, many users | ~1.4k (first load) | ≈ 0 | **~3k** (single-flight) | small |
+| Label-phase GETs (cold) | ~30 per block (one per label column) | ≈ 0 | **low**: 1/N slice, local cache | low |
 
 **Takeaways**
 - **Chunk-phase GETs scale the same way in both systems.** Cortex also reads one range per data column
@@ -1330,10 +1292,7 @@ written days. Tune N, the per-resolution window counts, fan-out overrides and th
 
 ---
 
-## 21. Opens, Pending Decisions, Deferred Work
-
-### Pending decisions
-None. PD-1 to PD-6 were resolved in review round 4 (D18–D23, §3).
+## 21. Opens and Deferred Work
 
 ### Opens
 
@@ -1346,7 +1305,7 @@ None. PD-1 to PD-6 were resolved in review round 4 (D18–D23, §3).
 | O-5 | When, if ever, is a finalized `SelectRawPartitionsExec` deserialized on another node? | Verify; re-lookup fallback |
 | O-6 | Pre-agg datasets: same format; raw retention vs daily cadence | Same format; verify |
 | O-7 | Move data-shape stats into the Spark job | Move |
-| O-8 | Persistent chunk cache, decided from ghost-cache data | v2 |
+| O-8 | Persistent chunk cache, decided from ghost-cache data | Next iteration |
 | O-9 | Real numbers: namespaces/workspaces, series per namespace, label names, query range distribution (QPS known) | Validates N, the window counts and packing thresholds in P6 |
 | O-10 | Production use of `target-schema` (which datasets, how often it changes) | Affects §7.5 |
 | O-11 | Tiny-query latency (one S3 round trip ≈ 30–60 ms vs ~5 ms Cassandra) | Accept |
