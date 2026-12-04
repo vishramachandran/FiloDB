@@ -55,8 +55,6 @@ flowchart LR
   P[Planner<br/>LongTimeRangePlanner + DS planner] -->|2^s leaves per query,<br/>each a bucket range| DS
 ```
 
-![1. Summary (rendered)](objectstore-downsample-parquet-diagrams/01-summary.svg)
-
 - **Writer.** A daily Spark job reads one UTC day of raw data from Cassandra. It:
   1. scans the ingestion-time index for part keys;
   2. computes each series' **`partitionKeyHash`** (target-schema-aware) and **`shardKeyHash`**, plus a
@@ -153,8 +151,6 @@ flowchart LR
   RC -->|refresh: pks_by_update_time| SH
   SH -->|per-series readRawPartitions<br/>parallelism 30| DSC
 ```
-
-![4. Background: Today's Downsample Path (rendered)](objectstore-downsample-parquet-diagrams/02-background-today-s-downsample-path.svg)
 
 Facts that shape this design (citations in Appendix B):
 - **Index and lookup.**
@@ -327,8 +323,6 @@ flowchart TB
   end
 ```
 
-![7.4 Per-tenant fan-out (DS spread) and leaf routing (rendered)](objectstore-downsample-parquet-diagrams/03-per-tenant-fan-out-ds-spread-and-leaf-routing.svg)
-
 - **Small tenants issue fewer leaves, so fewer GETs.** A 50-series metric doesn't cost 32 GETs per day.
 - **Placement within the range depends on `skHash`.** Different tenants and metrics with small fan-out
   then land on different pods rather than piling onto shard 0's pod. The pod still owns part of the
@@ -426,8 +420,6 @@ flowchart LR
   T --> F3[chunks.5m tail]
 ```
 
-![8.3 Manifest and tail pack (per day) (rendered)](objectstore-downsample-parquet-diagrams/04-manifest-and-tail-pack-per-day.svg)
-
 ```protobuf
 message NsEntry {
   string ws = 1; string ns = 2; uint32 part = 3; bool packed = 4;
@@ -469,8 +461,6 @@ sequenceDiagram
   R->>S3: on change: GET manifest + tail pack, swap day atomically
   Note over R: queries pin the generation they saw;<br/>G_old deleted after the GC grace period
 ```
-
-![8.4 Commit protocol (atomic per day) (rendered)](objectstore-downsample-parquet-diagrams/05-commit-protocol-atomic-per-day.svg)
 
 S3 has strong read-after-write consistency, so `CURRENT` flips atomically. Cache keys include the
 generation.
@@ -654,8 +644,6 @@ flowchart TB
   S1 --> S2 --> S3s --> S4 --> S5
 ```
 
-![10.1 Pipeline (rendered)](objectstore-downsample-parquet-diagrams/06-pipeline.svg)
-
 Only part keys (~0.2–1 KB each) are shuffled. Raw chunks are read once, by the task that writes them.
 
 ### 10.2 Stage 1: index scan
@@ -757,8 +745,6 @@ classDiagram
   DownsamplePartKeyIndexReader <|.. ObjectStorePartKeyIndex
 ```
 
-![11.1 Interface (D10) (rendered)](objectstore-downsample-parquet-diagrams/07-interface-d10.svg)
-
 `ChunkSource.lookupPartitionsAsync` is added with a default that wraps the sync method.
 `MultiSchemaPartitionsExec` and the metadata plans switch to it.
 
@@ -782,8 +768,6 @@ sequenceDiagram
     Pod->>S3: on change: GET manifest + tail pack, swap day atomically
   end
 ```
-
-![11.2 Bootstrap and refresh (D15) (rendered)](objectstore-downsample-parquet-diagrams/08-bootstrap-and-refresh-d15.svg)
 
 - Every pod caches **all** days' manifests and tail packs, because every file holds every bucket. That's
   about 366 GETs per pod per bootstrap, and a few GB on disk (§18.3).
@@ -819,8 +803,6 @@ sequenceDiagram
   CS->>S3: GET ranges (bounded in-flight)
   CS-->>QE: PagedReadablePartition per series (all days)
 ```
-
-![11.3 Query flow (one leaf) (rendered)](objectstore-downsample-parquet-diagrams/09-query-flow-one-leaf.svg)
 
 ### 11.4 Filter evaluation per (day, file)
 
@@ -968,8 +950,6 @@ classDiagram
   DownsampledTimeSeriesStore o-- DownsampledShardBase
 ```
 
-![13. ObjectStoreDownsampledTimeSeriesShard and Code Sharing (rendered)](objectstore-downsample-parquet-diagrams/10-objectstoredownsampledtimeseriesshard-and-code-sha.svg)
-
 | Responsibility | Base | Cassandra | Object store |
 |---|---|---|---|
 | Readiness, resolution choice, stats, limit policy, `makePagedPartition` | ✓ | | |
@@ -1051,8 +1031,6 @@ flowchart LR
   P2["Phase 2: new partitions<br/>object store only"] -.->|later iteration,<br/>separate effort| P3["Cutover of existing partitions<br/>(out of scope)"]
 ```
 
-![16. Rollout: Dual-Write Vetting, Then New Partitions (rendered)](objectstore-downsample-parquet-diagrams/11-rollout-dual-write-vetting-then-new-partitions.svg)
-
 ### Phase 0: staging
 
 - Run the Cassandra DS jobs and the object-store job off the same raw data in a staging partition.
@@ -1070,8 +1048,6 @@ flowchart LR
   PL[DS planner] -->|all leaves| CDC
   PL -.->|sampled shadow leaves,<br/>results compared, not returned| ODC
 ```
-
-![Phase 1: dual-write vetting in a few production partitions (rendered)](objectstore-downsample-parquet-diagrams/12-phase-1-dual-write-vetting-in-a-few-production-par.svg)
 
 - **Writes.**
   - The existing 6-hourly Cassandra DS jobs keep running unchanged.
@@ -1384,8 +1360,6 @@ flowchart LR
   P2 --> P6
   P5 --> P6
 ```
-
-![20. Implementation Plan and Testing (rendered)](objectstore-downsample-parquet-diagrams/13-implementation-plan-and-testing.svg)
 
 **P0 – Interfaces and hashing** (no behavior change)
 - `DownsamplePartKeyIndexReader` plus the Lucene adapter.
