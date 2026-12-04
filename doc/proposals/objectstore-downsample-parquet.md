@@ -459,7 +459,7 @@ sequenceDiagram
   D->>S3: PUT day=D/_manifest/CURRENT {generation: G, previous: G_old}  ← commit point
   R->>S3: periodic GET CURRENT (last N days)
   R->>S3: on change: GET manifest + tail pack, swap day atomically
-  Note over R: queries pin the generation they saw;<br/>G_old deleted after the GC grace period
+  Note over R: queries pin the generation they saw<br/>G_old deleted after the GC grace period
 ```
 
 S3 has strong read-after-write consistency, so `CURRENT` flips atomically. Cache keys include the
@@ -762,7 +762,7 @@ sequenceDiagram
     Pod->>S3: GET G/tails.bin
     Pod->>Disk: store
   end
-  Note over Pod: ready once all days' manifests are present;<br/>a query on a day whose tail pack is missing fetches it on demand
+  Note over Pod: ready once all days' manifests are present<br/>a query on a day whose tail pack is missing fetches it on demand
   loop every 10m
     Pod->>S3: GET CURRENT for the last 3 days
     Pod->>S3: on change: GET manifest + tail pack, swap day atomically
@@ -792,9 +792,9 @@ sequenceDiagram
   Ix->>Ix: G0–G1 checks
   Ix->>C: metric run rows, then s_bucket pages → slice [rowFrom,rowTo) per run
   C-->>S3: miss → coalesced GET (1 MiB blocks)
-  Ix->>Ix: evaluate remaining filters within slices → RowRanges; G2
+  Ix->>Ix: evaluate remaining filters within slices → RowRanges, check G2
   Ix->>Ix: s_n_* for matched rows → G3
-  Ix->>Ix: materialize labels (s_col_indexes) → rebuild part keys → align across days; G5
+  Ix->>Ix: materialize labels (s_col_indexes) → rebuild part keys → align across days, check G5
   Ix-->>Sh: IndexLookupResult
   Sh->>CS: chunk bytes from chunk tails → G4
   Sh-->>L: PartLookupResult(storeHandle)
