@@ -22,7 +22,7 @@
 13. [ObjectStoreDownsampledTimeSeriesShard and Code Sharing](#13-objectstoredownsampledtimeseriesshard-and-code-sharing)
 14. [Query Guardrails and Fail-Fast](#14-query-guardrails-and-fail-fast)
 15. [Long-Range Queries](#15-long-range-queries)
-16. [Migration: Dual-Write Validation](#16-migration-dual-write-validation)
+16. [Rollout: Dual-Write Vetting, Then New Partitions](#16-rollout-dual-write-vetting-then-new-partitions)
 17. [Caching](#17-caching)
 18. [Capacity Model and Comparison With Cortex](#18-capacity-model-and-comparison-with-cortex)
 19. [Configuration](#19-configuration)
@@ -79,7 +79,8 @@ flowchart LR
 ## 2. Goals, Non-Goals, Guardrails
 
 **Goals**
-- Move downsampled data to S3, which removes the Cassandra downsample keyspace and cluster.
+- Vet the design with **dual-write in a few production partitions**, then store downsampled data in S3
+  for **new Mosaic partitions (cells)**, so they need no Cassandra downsample keyspace or cluster.
 - Query latency competitive with today for dashboards, and better for long ranges.
 - Bounded memory and IO per query, with fail-fast before the bulk of the IO.
 - No changes to the engine below `scanPartitions`.
@@ -87,6 +88,8 @@ flowchart LR
   data layout.
 
 **Non-goals (v1)**
+- Cutting existing partitions over from Cassandra DS to the object store (routing between stores,
+  backfill, decommission). That is a separate effort, scoped in a later iteration (§16).
 - Store gateway.
 - Raw data in S3.
 - Persistent chunk cache.
@@ -117,7 +120,7 @@ flowchart LR
 | D3 | Large namespaces get their own files; small namespaces are packed per ws | Decided |
 | D4 | Shared labels file; one chunks file per resolution | Decided |
 | D5 | One bucket per region | Decided |
-| D6 | Dual-write validation, then cutover | Decided |
+| D6 | **Dual-write in a few production partitions** to vet architecture and performance; then object-store DS **for new Mosaic partitions only**. Cutover of existing partitions is a separate, later effort. | Decided |
 | D7 | Job runs once a day | Decided |
 | D8 | Time windows configurable per resolution; code not coupled to the count | Decided |
 | D9 | **Query shards are decoupled from ingestion shards.** Work is divided by `partitionKeyHash` buckets, and both hashes are stored. | Decided |
@@ -695,7 +698,7 @@ Only part keys (~0.2–1 KB each) are shuffled. Raw chunks are read once, by the
 | `l__other` dictionary over budget | Reduce rows per row group for that file |
 | Row or byte caps exceeded | Spill to the next part at a metric boundary |
 | Series has > 128 labels, a value > 4 KiB, or > 16 KiB of labels | **Not downsampled.** `ds_series_rejected{reason}` metric plus a `_rejects/` entry. |
-| Rebuilt part key ≠ original | Count, sample and write anyway during dual-write; can be made fatal later |
+| Rebuilt part key ≠ original | Count, sample and write anyway during dual-write vetting; can be made fatal later |
 | `PartitionHashing` result ≠ the gateway's (sampled check against raw part-key tables, using the ingestion shard derived from the hashes) | Alert. Correctness depends on planner/job hash parity, which is guaranteed by sharing code; the gateway check is defense in depth. |
 
 ### 10.5 Stage 4: read, downsample, write
@@ -723,7 +726,9 @@ Only part keys (~0.2–1 KB each) are shuffled. Raw chunks are read once, by the
   committed by `D+1 + 24h`.
 - **Freshness.** Day D becomes queryable at about D+1 04:00–06:00 UTC. `latestDownsampleTimestampFn` must
   use the last committed day. Verify raw retention for pre-agg datasets (O-6).
-- During dual-write the existing 6-hourly Cassandra jobs keep running unchanged.
+- The daily job runs in object-store partitions and in the dual-write vetting partitions. In vetting
+  partitions it runs alongside the unchanged 6-hourly Cassandra DS jobs, which roughly doubles raw
+  Cassandra read load for downsampling; stagger the start times. Other existing partitions are untouched.
 
 ---
 
@@ -996,7 +1001,8 @@ classDiagram
 | Time split + stitch at target-schema change points inside the range | same (§7.5) |
 | `latestDownsampleTimestampFn` = last committed day | `LongTimeRangePlanner` |
 | Audit for any assumption that DS `numShards` equals raw `numShards` | planners, `ShardMapper` users (O-14) |
-| Dual-write shadow reads and time-based routing | §16 |
+| Per-partition DS store type: in an object-store partition, `LongTimeRangePlanner`'s downsample planner uses the settings above. No routing between Cassandra DS and object store inside a partition in v1. | per-partition config (§16) |
+| Sampled shadow dispatch of downsample leaves to the object-store DS cluster in dual-write vetting partitions (results compared, never returned) | DS planner, vetting partitions only (§16) |
 
 ---
 
@@ -1036,40 +1042,95 @@ classDiagram
 
 ---
 
-## 16. Migration: Dual-Write Validation
+## 16. Rollout: Dual-Write Vetting, Then New Partitions
 
 ```mermaid
-gantt
-  dateFormat  YYYY-MM-DD
-  title Dual-write migration (illustrative)
-  section Writers
-  Existing 6h Cassandra DS jobs        :active, w1, 2027-01-01, 240d
-  New daily S3 job                     :w2, 2027-01-01, 365d
-  section Validation
-  Offline file validator (Spark)       :fv, 2027-01-08, 30d
-  Shadow queries (sampled, compare)    :sq, 2027-01-20, 45d
-  section Routing
-  S3 serves days >= cutover-from       :r1, 2027-03-06, 300d
-  Cassandra DS serves days < cutover-from (ages out) :r2, 2027-03-06, 183d
-  section Decommission
-  Stop Cassandra DS job + cluster      :milestone, 2027-09-05, 0d
+flowchart LR
+  P0["Staging<br/>both stores, same raw data"] --> P1
+  P1["Phase 1: dual-write vetting<br/>a few existing prod partitions<br/>Cassandra DS serves queries<br/>object store in shadow"] -->|exit criteria met| P2
+  P2["Phase 2: new partitions<br/>object store only"] -.->|later iteration,<br/>separate effort| P3["Cutover of existing partitions<br/>(out of scope)"]
 ```
 
-![16. Migration: Dual-Write Validation (rendered)](objectstore-downsample-parquet-diagrams/11-migration-dual-write-validation.svg)
+![16. Rollout: Dual-Write Vetting, Then New Partitions (rendered)](objectstore-downsample-parquet-diagrams/11-rollout-dual-write-vetting-then-new-partitions.svg)
 
-1. **Shadow write.**
-   - Both jobs run (about 2× raw Cassandra read load; stagger start times).
-   - `ParquetDsValidator` compares part keys, series sets and decoded samples against Cassandra DS for
-     sampled days.
-2. **Shadow read.**
-   - Deploy a new DS StatefulSet with the object-store factory and N query shards.
-   - Sampled leaves go to both clusters. The Cassandra result is returned, and the two are compared
-     asynchronously.
-3. **Cutover by time.**
-   - `[cutover-from, raw boundary)` goes to S3, older ranges go to Cassandra DS.
-   - Rollback is a config flip while the Cassandra job still runs.
-   - Optional backfill (O-1).
-4. **Decommission** the Cassandra DS cluster.
+### Phase 0: staging
+
+- Run the Cassandra DS jobs and the object-store job off the same raw data in a staging partition.
+- Exercise `ParquetDsValidator` and the shadow-query harness before touching production.
+
+### Phase 1: dual-write vetting in a few production partitions
+
+Choose a few existing production partitions that represent real cardinality, label shapes and query mix,
+including at least one large partition.
+
+```mermaid
+flowchart LR
+  RAW[(Raw Cassandra)] --> CJ[6h Cassandra DS jobs<br/>unchanged] --> CDS[(Cassandra DS)] --> CDC[Cassandra DS cluster<br/>SERVES queries]
+  RAW --> OJ[Daily object-store job] --> S3[(S3 bucket)] --> ODC[Object-store DS cluster<br/>N = 32, shadow only]
+  PL[DS planner] -->|all leaves| CDC
+  PL -.->|sampled shadow leaves,<br/>results compared, not returned| ODC
+```
+
+![Phase 1: dual-write vetting in a few production partitions (rendered)](objectstore-downsample-parquet-diagrams/12-phase-1-dual-write-vetting-in-a-few-production-par.svg)
+
+- **Writes.**
+  - The existing 6-hourly Cassandra DS jobs keep running unchanged.
+  - The daily object-store job runs alongside them from the same raw data, staggered. Expect about 2× raw
+    Cassandra read load for downsampling in these partitions.
+- **Reads.**
+  - **Cassandra DS keeps serving every query, so users see no change.**
+  - An object-store DS cluster is deployed in the partition. The DS planner sends a configurable sample of
+    downsample leaves to it as shadow requests and compares asynchronously: series count, sample count,
+    value checksums, latency, S3 requests and bytes. Shadow results are never returned.
+- **Offline validation.** `ParquetDsValidator` compares part keys, series sets and decoded samples against
+  Cassandra DS for sampled days.
+- **Load tests on real data.** The P6 burst gate (10 QPS of 30-day dashboards for 5 minutes on freshly
+  written days) runs against the shadow cluster, isolated from user traffic.
+- **Rollback.** None needed: turn off the shadow job and cluster. Cassandra DS is untouched.
+
+**Exit criteria** (thresholds to agree before Phase 1 starts):
+
+| Area | Criterion |
+|---|---|
+| Correctness | Shadow-query and validator mismatch rates are below threshold, and every mismatch is explained. Part-key rebuild mismatches are zero or explained. |
+| Latency | Object-store p50 and p99 per query class (range length, series count) are within the agreed SLO relative to Cassandra DS |
+| Burst | The P6 burst gate passes: p99 within SLO, `SlowDown` rate below threshold |
+| Cost | Measured S3 request rate and cost per partition are within the model in §18, or the model is updated |
+| Job | The daily job finishes within its window (`D+1 + 24h` alert never fires), and executor memory and disk stay within sizing |
+| Operations | Bootstrap time, cache footprint and refresh behavior on pods match §11.2 and §18.3 |
+
+**After Phase 1.** The vetting partitions go back to Cassandra DS only: stop the object-store job and
+cluster. Optionally keep dual-writing them to build S3 history for the later cutover effort (O-1).
+
+### Phase 2: new partitions use the object store only
+
+- Partition provisioning config selects `downsample-store = cassandra | objectstore`. New partitions get
+  `objectstore`:
+  - `ObjectStoreDownsamplerMain` and `ObjectStoreRetentionMain`;
+  - a DS cluster with `ObjectStoreDownsampledTSStoreFactory`;
+  - no Cassandra DS keyspace or cluster.
+- **Query routing across partitions doesn't change.** `MultiPartitionPlanner` already sends each
+  partition's work to that partition. Inside an object-store partition, `LongTimeRangePlanner` points its
+  downsample planner at the object-store DS cluster, using its own `num-shards`, bucket-range leaves and
+  DS spread (§13).
+- **No Cassandra DS to compare against.** Production correctness relies on the in-job self-check: for a
+  sample of series, the job re-reads the written cells and compares them with the values it downsampled
+  from raw (`ds_selfcheck_mismatch`).
+- **Rollback in a new partition.** Switch the store type to `cassandra` going forward and re-downsample
+  what is still in raw retention. Older days exist only in S3. Phase 1 should make this unlikely.
+
+### Out of scope: cutting existing partitions over
+
+Moving existing partitions' long-term storage from Cassandra DS to the object store is a separate effort,
+scoped in a later iteration. It covers:
+- time-based routing between the two stores inside a partition;
+- optional backfill of Cassandra DS history;
+- turning dual-write into serving;
+- decommissioning Cassandra DS.
+
+Nothing in this design blocks it. The file format, the manifests and the daily job are the same for any
+partition, per-day generations allow writing history after the fact, and the Phase 1 shadow and
+validation tooling is reusable.
 
 ---
 
@@ -1318,13 +1379,13 @@ flowchart LR
   P1 --> P3[P3 Reader:<br/>slice location, filters,<br/>materialization, alignment,<br/>streaming, caches, limits]
   P0 --> P3
   P3 --> P4[P4 Shard + store factory<br/>+ metrics]
-  P0 --> P5[P5 Planner: DS num-shards,<br/>bucket-range leaves, DS spread,<br/>target-schema routing + split/stitch,<br/>shadow reads, time routing]
+  P0 --> P5[P5 Planner + rollout: DS num-shards,<br/>bucket-range leaves, DS spread,<br/>target-schema routing + split/stitch,<br/>per-partition store type, shadow leaves]
   P4 --> P6[P6 Load tests + tuning:<br/>N, windows, fan-out, coalescing]
   P2 --> P6
   P5 --> P6
 ```
 
-![20. Implementation Plan and Testing (rendered)](objectstore-downsample-parquet-diagrams/12-implementation-plan-and-testing.svg)
+![20. Implementation Plan and Testing (rendered)](objectstore-downsample-parquet-diagrams/13-implementation-plan-and-testing.svg)
 
 **P0 – Interfaces and hashing** (no behavior change)
 - `DownsamplePartKeyIndexReader` plus the Lucene adapter.
@@ -1361,16 +1422,17 @@ rebuild, alignment, streaming with intra-leaf parallelism, caches, G0–G7.
 - `SlowDown` count;
 - ghost-cache hit rate.
 
-**P5 – Planner and migration:**
+**P5 – Planner and rollout:**
 - DS `num-shards` and the DS spread provider;
 - `bucketRange` on leaves (proto);
 - executing-shard choice by `skHash`;
 - target-schema single-leaf routing, and split + stitch at change points;
 - `latestDownsampleTimestampFn`;
 - audit of shard-count assumptions;
-- shadow reads and time routing.
+- per-partition `downsample-store` config and deployment wiring;
+- shadow-leaf dispatch and comparison for dual-write vetting partitions, plus the staging harness (§16).
 
-**P6 – Load tests**, including the burst gate: 10 QPS of 30-day dashboards for 5 minutes on freshly
+**P6 – Load tests** in staging and Phase 1 vetting partitions, including the burst gate: 10 QPS of 30-day dashboards for 5 minutes on freshly
 written days. Tune N, the per-resolution window counts, fan-out overrides and the coalescing parameters.
 
 **Testing**
@@ -1382,7 +1444,7 @@ written days. Tune N, the per-resolution window counts, fan-out overrides and th
 | Slicing | For random N ≤ 2^B and fan-out s, the union of leaf slices equals all rows exactly once, per file and per day. Old files with a smaller B take the per-row fallback. |
 | Target schema | Single-leaf routing returns the same result as full fan-out. A change inside the range gives correct stitched results at the change boundary (`rate` across it). |
 | Format | Decoder differential tests against parquet-java. Interop reads of the labels files with DuckDB/pyarrow. Lockstep alignment. Window counts 1, 3 and 6 mixed within a query. Uncompressed and zstd cells. |
-| Equivalence | Cassandra DS and S3 paths return identical results across schemas and functions, including across midnight |
+| Equivalence | In tests, staging and Phase 1 vetting partitions, Cassandra DS and S3 paths return identical results across schemas and functions, including across midnight |
 | Limits | Each G-check rejects before the IO it claims to precede (IO counters) |
 | Elasticity | Changing N and the DS spread at runtime gives identical results |
 | Faults | Latency, 5xx/`SlowDown`, truncation, mid-query generation swap, expired-resolution 404 |
@@ -1395,7 +1457,9 @@ written days. Tune N, the per-resolution window counts, fan-out overrides and th
 
 | # | Open | Proposed handling |
 |---|---|---|
-| O-1 | Backfill Cassandra DS history, or let it age out | Decide after validation |
+| O-1 | After Phase 1, keep dual-writing the vetting partitions to build S3 history for the later cutover, or stop? | Decide at the Phase 1 exit review |
+| O-18 | Which production partitions to use for Phase 1, the shadow sample rate, and the exit-criteria thresholds | Agree before Phase 1 |
+| O-17 | Cutover of existing partitions from Cassandra DS to the object store (routing, backfill, decommission) | Separate effort, later iteration |
 | O-2 | AWS S3 vs S3-compatible (tag lifecycle, limits, consistency) | Assume AWS; verify |
 | O-3 | Empty metadata results: set `resultCouldBePartial` + reason? | Yes |
 | O-4 | Metadata queries for recent ranges route to raw? | Verify |
