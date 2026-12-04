@@ -1,8 +1,0 @@
-flowchart LR
-  RC[(Raw Cassandra)] -->|every 6h<br/>token-range splits| DJ[DownsamplerMain<br/>chunks]
-  RC -->|every 6h<br/>per shard| IJ[DSIndexJobMain<br/>part keys]
-  DJ --> DSC[(DS Cassandra keyspace)]
-  IJ --> DSC
-  DSC -->|bootstrap| SH[DownsampledTimeSeriesShard<br/>Lucene index]
-  RC -->|refresh: pks_by_update_time| SH
-  SH -->|per-series readRawPartitions<br/>parallelism 30| DSC

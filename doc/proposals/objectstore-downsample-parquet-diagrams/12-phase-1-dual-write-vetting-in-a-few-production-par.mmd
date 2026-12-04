@@ -1,5 +1,0 @@
-flowchart LR
-  RAW[(Raw Cassandra)] --> CJ[6h Cassandra DS jobs<br/>unchanged] --> CDS[(Cassandra DS)] --> CDC[Cassandra DS cluster<br/>SERVES queries]
-  RAW --> OJ[Daily object-store job] --> S3[(S3 bucket)] --> ODC[Object-store DS cluster<br/>N = 32, shadow only]
-  PL[DS planner] -->|all leaves| CDC
-  PL -.->|sampled shadow leaves,<br/>results compared, not returned| ODC
