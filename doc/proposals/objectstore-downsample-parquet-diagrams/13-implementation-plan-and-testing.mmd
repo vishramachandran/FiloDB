@@ -4,7 +4,7 @@ flowchart LR
   P1 --> P3[P3 Reader:<br/>slice location, filters,<br/>materialization, alignment,<br/>streaming, caches, limits]
   P0 --> P3
   P3 --> P4[P4 Shard + store factory<br/>+ metrics]
-  P0 --> P5[P5 Planner: DS num-shards,<br/>bucket-range leaves, DS spread,<br/>target-schema routing + split/stitch,<br/>shadow reads, time routing]
+  P0 --> P5[P5 Planner + rollout: DS num-shards,<br/>bucket-range leaves, DS spread,<br/>target-schema routing + split/stitch,<br/>per-partition store type, shadow leaves]
   P4 --> P6[P6 Load tests + tuning:<br/>N, windows, fan-out, coalescing]
   P2 --> P6
   P5 --> P6

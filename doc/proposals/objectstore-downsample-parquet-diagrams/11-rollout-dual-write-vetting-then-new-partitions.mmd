@@ -1,0 +1,4 @@
+flowchart LR
+  P0["Staging<br/>both stores, same raw data"] --> P1
+  P1["Phase 1: dual-write vetting<br/>a few existing prod partitions<br/>Cassandra DS serves queries<br/>object store in shadow"] -->|exit criteria met| P2
+  P2["Phase 2: new partitions<br/>object store only"] -.->|later iteration,<br/>separate effort| P3["Cutover of existing partitions<br/>(out of scope)"]
