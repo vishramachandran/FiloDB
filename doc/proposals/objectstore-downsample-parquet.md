@@ -147,6 +147,7 @@ flowchart LR
 | D22 | **3 windows per day (8h) by default**, configurable per resolution (any divisor of 24h) | Decided |
 | D23 | **Full fan-out**: every query goes to all N query shards, as raw queries go to all ingestion shards today. Per-namespace fan-out isn't deployed today and isn't in v1. | Decided |
 | D24 | **`SeriesHashing` v1**: a new DS-owned colocation hash, XXH64 over sorted, length-prefixed label key/value bytes, target-schema-aware, versioned per file. Shared only by the Spark job and the DS planner; no parity with the gateway. | Decided |
+| D25 | **Per-row cell offsets**: the labels file stores, per resolution and window, each row's byte offset and length in the chunks file (`s_off_*`, `s_len_*`). Leaves fetch exactly the cells of their matched rows, independent of chunk page boundaries and of N. Chunk cells stay OPTIONAL; pages stay 1 MiB. | Decided |
 
 ---
 
@@ -249,7 +250,8 @@ shard's slice contiguous (§7, X16).
 | X13 | Whole shard result in memory | Streaming per series, bounded budget | Memory |
 | X14 | Stateless queriers | Shard ownership for cache affinity, but **any pod can serve any range** | Locality plus elasticity |
 | X15 | Schema computed from the TSDB index | Computed from **part keys** (stats pass) before any chunk is read | Same principle |
-| X16 | Vertical sharding (experimental, off by default): a per-query hash of grouping labels, applied after label materialization, so every shard repeats the label phase and reads scattered chunk pages | **Fixed write-time hash bucket in the sort key**: each shard reads only its contiguous slice of label *and* chunk pages. Partial aggregates merge across leaves, so no query-dependent hash is needed. | ~1/N label IO per shard, with no repeated label phase. Chunk bytes stay near 1× only when slices are much larger than a chunk page (O-19). |
+| X16 | Vertical sharding (experimental, off by default): a per-query hash of grouping labels, applied after label materialization, so every shard repeats the label phase and reads scattered chunk pages | **Fixed write-time hash bucket in the sort key**: each shard reads only its contiguous slice of label *and* chunk pages. Partial aggregates merge across leaves, so no query-dependent hash is needed. | ~1/N label IO per shard, with no repeated label phase. Chunk bytes: exactly the matched rows' cells, via per-row offsets (D25). |
+| X17 | Chunk reads at page granularity | **Per-row cell offsets** in the labels file (D25) | Exact byte ranges for any slice or filter, independent of page boundaries and N |
 
 ---
 
@@ -339,7 +341,8 @@ For each file and each metric run that survives pruning:
    - Binary search for `[bucketLo, bucketHi)`, giving `[rowFrom, rowTo)`.
    - The cost is O(log rows) per run.
 3. **Evaluate the remaining label filters, and later fetch chunks, only within `[rowFrom, rowTo)`.**
-   Page pruning comes from the offset index.
+   Label page pruning comes from the offset index. Chunk byte ranges come from the matched rows'
+   `s_off_*`/`s_len_*` values (D25), so the chunk fetch doesn't depend on where chunk pages begin.
 
 Without the bucket in the sort key, every shard would read all of a run's label pages and evaluate a hash
 per row. Its rows would also be scattered across every chunk page, so every shard would fetch every page.
@@ -525,6 +528,8 @@ generation.
 | `s_schema` | INT32 | REQ | RLE_DICT | zstd | ✓ | | Downsample schema ID |
 | `s_min_ts`, `s_max_ts` | INT64 | REQ | DELTA_BINARY_PACKED | zstd | ✓ | | First and last sample in the day |
 | `s_n_<res>_<w>` | INT32 | REQ | DELTA_BINARY_PACKED | zstd | ✗ | | Sample count per resolution and window; columns generated from each resolution's window config |
+| `s_off_<res>_<w>` | INT64 | REQ | DELTA_BINARY_PACKED | zstd | ✗ | | **Cell offset (D25):** absolute byte position, in `chunks.<res>`, of the row's `c_<w>` value (its 4-byte length prefix). For a null cell, the position of the next cell, which keeps the column monotonic within a page. |
+| `s_len_<res>_<w>` | INT32 | REQ | DELTA_BINARY_PACKED | zstd | ✗ | | **Cell length (D25):** bytes of the cell excluding the prefix; 0 for a null cell. The fetch range is `[off, off + 4 + len)`. |
 
 **Part key reconstruction** (not stored):
 ```
@@ -538,6 +543,23 @@ columns), dictionary-encoded on both leaves, with a bloom filter on `value` (and
 Spark, DuckDB and Trino read it natively. Filters on overflow labels are evaluated after the
 ws/ns/metric/bucket narrowing (§11.4).
 
+**Per-row cell offsets (D25).** Inside a Parquet page, a row's cell can only be found by reading the
+page from its start: the definition levels say which rows are null, and the PLAIN length prefixes have
+to be summed. Without help, a leaf whose slice starts mid-page downloads the page prefix, and with
+small slices many leaves download the same pages. `s_off_*`/`s_len_*` record where every cell is, so:
+- a leaf fetches **exactly** its matched rows' cells, coalesced by `RangePlanner` (§12.2), for any N
+  and any metric size;
+- a selective filter (e.g. 3 of a slice's 60 rows) fetches only those 3 cells;
+- the pre-IO byte check G4 is exact (§14).
+
+The leaf reads these columns only for its matched rows, in the same label-phase reads it already does.
+Delta encoding keeps them to a few bytes per row. Labels files stay readable by any Parquet tool; the
+offsets are plain integer columns.
+
+**Applies to uncompressed cells only.** With `data-compression = zstd` (D21) the offset columns are
+omitted (`filodb.cell.offsets = false`), and the reader falls back to reading whole pages through the
+offset index.
+
 ### 9.2 Chunks file (`*.chunks.<res>.parquet`): combined cell (D20)
 
 Row *i* is the same series as row *i* of the labels file. The row groups have identical row counts.
@@ -548,7 +570,8 @@ Row *i* is the same series as row *i* of the labels file. The row groups have id
 
 - **One GET per window per slice.** Parquet stores each column contiguously in a row group. Putting all
   of a series' FiloDB columns in one Parquet column means a leaf's slice of a window is one contiguous
-  byte range. Per-column cells would need one range per FiloDB column.
+  byte range, located exactly by the per-row offsets (D25). Per-column cells would need one range per
+  FiloDB column.
 - **Bytes.** A query reads every column of the series' schema for the windows it touches (e.g.
   `ds-gauge`: 6 vectors where 2–3 are needed). Within a coalesced range this costs far less than extra
   S3 requests. Unwanted vectors are skipped by their length word without copying or decoding.
@@ -626,7 +649,7 @@ counts mix transparently.
 | Parameter | Labels | Chunks |
 |---|---|---|
 | Rows per row group | Same as chunks (aligned) | Planned so the largest resolution's row group ≈ 128 MiB, at most 1M rows |
-| Page target | 16 KiB; row limit 2k for filter columns (metric, `s_bucket`, hot dedicated labels), 20k for sparse columns, to bound the offset index size | 1 MiB, ≤ 2k rows |
+| Page target | 16 KiB; row limit 2k for filter columns (metric, `s_bucket`, hot dedicated labels), 20k for sparse columns, to bound the offset index size. `s_off_*`/`s_len_*` use the 16 KiB target with no row limit. | 1 MiB, ≤ 2k rows (page boundaries don't affect fetch precision, D25) |
 | Dictionary page max | 1 MiB (4 MiB `l__other`) | n/a |
 | Page checksums | on | on |
 
@@ -636,7 +659,7 @@ counts mix transparently.
 |---|---|
 | Format and identity | `filodb.format.version`, `filodb.dataset`, `filodb.generation`, `filodb.writer` |
 | Time | `filodb.day.start.ms`, `filodb.day.end.ms`, `filodb.windows` (per resolution), `filodb.resolutions` |
-| Layout | `filodb.bucket.bits`, `filodb.hash.version` (`1`), `filodb.hash.excluded.labels`, `filodb.cell.layout` (`combined`; reserved for evolution), `filodb.data.compression`, `filodb.sort.columns` |
+| Layout | `filodb.bucket.bits`, `filodb.hash.version` (`1`), `filodb.hash.excluded.labels`, `filodb.cell.layout` (`combined`; reserved for evolution), `filodb.cell.offsets` (D25), `filodb.data.compression`, `filodb.sort.columns` |
 | Rows | `filodb.labels.row.count` (labels and chunks asserted equal), `filodb.ns` (`[{ws, ns, rowStart, rowCount, rgStart, rgCount}]`) |
 | Labels and schema | `filodb.target.schema` (per ns), `filodb.label.catalog` (dedicated in ordinal order, with counts and NDV; overflow names with counts), `filodb.schemas` |
 | Stats and lineage | `filodb.samples.total`, `filodb.chunk.bytes.total`, `filodb.lineage` |
@@ -739,11 +762,17 @@ Only part keys (~0.2–1 KB each) are shuffled. Raw chunks are read once, by the
 - **Downsampling.**
   - Reuse `BatchDownsampler` for all resolutions at once.
   - The chunk cutter closes chunks at window boundaries and at `max-chunk-rows`.
+  - **Drop series with zero samples on day D.** The widened ingestion-time scan (§10.2) returns series
+    whose samples all fall on D−1 or D+1. They get no row. Every written row has data in at least one
+    window; empty windows are null cells.
   - Emit cells in the configured layout (§9.2).
 - **Writing.**
   - `AlignedParquetFileSetWriter` is built on parquet-java's low-level API. It cuts row groups at the
     same row index in the labels writer and in every chunks writer, which `ParquetWriter` 1.15.2 can't
     do (R3).
+  - **Cell offsets (D25).** For each row group, the writer serializes the chunks row groups first, so
+    every cell's file position is known, then writes the labels row group with `s_off_*`/`s_len_*`. Both
+    are already buffered one row group at a time, so this changes ordering, not memory.
   - Peak memory is about one row group per open writer.
 - **Upload.** Write to local disk, then a multipart upload with checksums and tags. Speculative execution
   is off for this stage.
@@ -837,7 +866,7 @@ sequenceDiagram
   Ix->>Ix: s_n_* for matched rows → G3
   Ix->>Ix: materialize labels (s_col_indexes) → rebuild part keys → align across days, check G5
   Ix-->>Sh: IndexLookupResult
-  Sh->>CS: chunk bytes from chunk tails → G4
+  Sh->>CS: exact chunk bytes from s_len of matched rows → G4
   Sh-->>L: PartLookupResult(storeHandle)
   L->>Sh: scanPartitions
   Sh->>CS: per-day iterators over slice rows, coalesced GETs
@@ -876,7 +905,8 @@ sequenceDiagram
 ### 11.5 Label materialization and series alignment
 
 1. Take the union of `s_col_indexes` over matched rows to get the dedicated columns to read. Then read
-   those columns, plus `l__other` and `s_schema`, for pages overlapping the matched ranges.
+   those columns, plus `l__other`, `s_schema` and the touched windows' `s_off_*`/`s_len_*` (D25), for
+   pages overlapping the matched ranges.
 2. Rebuild part keys with a reusable `RecordBuilder` per query task.
 3. **Align series across days with a hash join** on part-key bytes:
    `HashMap[partKey → seriesId]` plus a per-day array of `(rowIndex, seriesId)` in file order. The
@@ -921,12 +951,15 @@ sequenceDiagram
 ### 12.3 Chunk fetch and decode (per day file, per slice)
 
 1. **Windows** overlapping `[chunkMethod.start, chunkMethod.end] ∩ day`, from the footer.
-2. **Pages:** the offset index of each touched `c_<w>` column, mapped to the
-   slice's matched rows, then coalesced into GETs. Bytes were already checked (G4).
+2. **Ranges (D25):** for each touched `c_<w>`, take `[s_off, s_off + 4 + s_len)` of every matched row
+   with `s_len > 0`, then coalesce with `RangePlanner` (≤ 1 MiB gap, ≤ 16 MiB range). No page headers
+   or definition levels are read. Bytes were already checked (G4).
+   - **zstd fallback:** files with `filodb.cell.offsets = false` use the offset index of each touched
+     column instead. They fetch whole pages covering the matched rows, then parse the v2 page header and
+     definition levels and decompress into a pooled buffer.
 3. **Stream:**
-   - Parse the v2 page header and the definition levels.
-   - If the column chunk is zstd-compressed (optional, D21), decompress the page into a pooled buffer
-     first. Uncompressed pages are used in place.
+   - Walk the fetched ranges row by row. Check that each cell's 4-byte length prefix equals `s_len`; a
+     mismatch fails the query with a corruption error and increments `ds_cell_offset_mismatch`.
    - Slice cells zero-copy and parse chunk records (`info`, then each vector by length word).
    - Build `RawChunkSet(info, vectors)` for the requested `colIds`, with empty buffers for the other
      columns.
@@ -1038,7 +1071,7 @@ classDiagram
   │ G2  after label filter in slice: max_d(rows) > series    │  s_bucket + filter-column label pages
   │ G3  Σ s_n_<res>_<w> (prorated) × bytes/sample > limit    │  + tiny s_n pages
   │ G5  distinct series while aligning across days > limit   │  + label materialization pages
-  │ G4  Σ chunk page sizes (offset index) + label bytes      │  + nothing (tails on disk)
+  │ G4  Σ (4 + s_len) of matched cells + label bytes (exact) │  + s_len pages of matched rows
   ╞══════════════════════════════════════════════════════════╡  ← no chunk bytes fetched above this line
   │ G6  streaming: fetched-bytes counter; rawScannedBytes     │  chunk pages
   │ G7  deadline / cancellation stops in-flight GETs         │
@@ -1139,8 +1172,8 @@ cluster. Optionally keep dual-writing them to build S3 history for the later cut
   downsample planner at the object-store DS cluster, using its own `num-shards` and bucket-range leaves
   (§13).
 - **No Cassandra DS to compare against.** Production correctness relies on the in-job self-check: for a
-  sample of series, the job re-reads the written cells and compares them with the values it downsampled
-  from raw (`ds_selfcheck_mismatch`).
+  sample of series, the job re-reads the written cells **through their stored offsets** (D25) and
+  compares them with the values it downsampled from raw (`ds_selfcheck_mismatch`).
 - **Rollback in a new partition.** Switch the store type to `cassandra` going forward and re-downsample
   what is still in raw retention. Older days exist only in S3. Phase 1 should make this unlikely.
 
@@ -1199,7 +1232,7 @@ small `s_bucket` and metric pages it needs to locate them.
 
 | Item | Per day (cell) | 183 days (per pod; every pod holds all) |
 |---|---|---|
-| Labels tails (30M rows; 2k-row pages on ~6 filter columns, 20k-row pages on ~110 sparse columns) | ~10–20 MB | ~2–4 GB |
+| Labels tails (30M rows; 2k-row pages on ~6 filter columns, 20k-row pages on ~110 sparse columns, plus 12 offset/length columns at 16 KiB pages) | ~10–25 MB | ~2–4.5 GB |
 | Chunks tails (combined cells, 3 window columns, 1 MiB pages, 2 resolutions) | ~3–8 MB | ~0.5–1.5 GB |
 | **Total local disk** | | **≈ 3–6 GB per pod** (unchanged in practice) |
 | Bootstrap GETs per pod | 2 per day | **~366** |
@@ -1207,7 +1240,7 @@ small `s_bucket` and metric pages it needs to locate them.
 ### 18.4 S3 GETs per query (warm label cache, combined cells, 3 windows)
 
 **Per leaf, per day file:** one GET per **window touched**, since each window is its own Parquet column
-chunk and a leaf's slice of it is one contiguous row range. This assumes slices are page-aligned (O-19).
+chunk and a leaf's slice of it is one contiguous byte range, located exactly by the per-row offsets (D25).
 Fully covered days touch 3 windows; the edge days of a range touch 1–3. Cold label slices add about 1–3
 GETs.
 
@@ -1245,9 +1278,8 @@ GET/s; ~0.9k used).
   (D23).
 - **Source:** the numbers are modelled from both code bases, not measured. They are hypotheses for P6,
   not conclusions.
-- **Chunk counts assume page-aligned slices.** A leaf must read a chunk page from its start (O-19). For
-  slices smaller than a chunk page, several leaves fetch the same pages, which adds requests and bytes
-  not shown here.
+- **Chunk reads are exact.** With per-row offsets (D25), a FiloDB leaf fetches only its matched cells,
+  so total chunk bytes across all leaves equal the matched data. That holds for any slice size.
 
 **What drives request count: independent readers per day file.**
 
@@ -1265,7 +1297,7 @@ FiloDB, N leaves                N readers, each: its 1/N slice of label and chun
 |---|---|---|
 | Label filter | ~2–12 requests (typ. ~4); 1 per constraint per row group, ≤ 3 sub-requests each | 0 warm (local disk cache), 1–3 cold, on its slice only |
 | Label materialization | ~16–90 (typ. ~30); one read per label column present in matched series | included above (`s_col_indexes` limits the columns read) |
-| Chunks | ~3–36 (typ. ~8); 3–4 data columns × 1–3 coalesced ranges | 3: one per window column (subject to O-19) |
+| Chunks | ~3–36 (typ. ~8); 3–4 data columns × 1–3 coalesced ranges | 3: one per window column, exact byte range (D25) |
 | **Total** | **~42 typical** | **3 warm / 4–6 cold** |
 
 **Whole-query totals (requests)**
@@ -1285,6 +1317,9 @@ FiloDB, N leaves                N readers, each: its 1/N slice of label and chun
   parallelism at about 100 requests.
 - **Repeated loads.** Cortex's shared memcached caches absorb repeated dashboard loads. FiloDB's
   single-flight cache only covers concurrent bursts; a persistent chunk cache remains an option (O-8).
+- **Bytes.** FiloDB leaves read exactly the matched cells (D25). Cortex vertical shards each read nearly
+  every chunk page of the run, so chunk bytes grow with the shard count; time-split-only Cortex reads
+  each run once.
 - **Long-range request count** can be reduced with range-aware fan-out (O-16), which isn't in v1.
 
 ---
@@ -1396,7 +1431,8 @@ flowchart LR
 **P1 – Format library** (new sbt module `objectstore`)
 - `SeriesOrdering`, the schema builders, footer, manifest and tail-pack codecs.
 - `AlignedParquetFileSetWriter`, `ParquetTail`, `PageDecoder` (zero-copy; zstd path), the combined-cell codec,
-  `RangePlanner`, `ObjectStoreClient`.
+  cell-offset tracking in the writer and offset-based range fetch in the reader (D25), `RangePlanner`,
+  `ObjectStoreClient`.
 - JMH benchmarks:
   - uncompressed vs zstd for the combined cells, per schema family (to guide the zstd option);
   - label compression with bucket sorting vs label-only sorting (B = 8);
@@ -1410,7 +1446,8 @@ flowchart LR
 `ObjectStoreRetentionMain`, `ParquetDsValidator`.
 
 **P3 – Reader.** Slice location (§7.3), filters (dedicated and overflow), materialization and part-key
-rebuild, alignment, streaming with intra-leaf parallelism, caches, G0–G7.
+rebuild, alignment, offset-based chunk fetch (D25), streaming with intra-leaf parallelism, caches,
+G0–G7.
 
 **P4 – Shard and factory, with metrics:**
 - GETs and bytes per phase;
@@ -1440,6 +1477,7 @@ written days. Tune N, the per-resolution window counts, fan-out overrides and th
 | Slicing | For random N ≤ 2^B and fan-out s, the union of leaf slices equals all rows exactly once, per file and per day. Old files with a smaller B take the per-row fallback. |
 | Target schema | Single-leaf routing returns the same result as full fan-out. A change inside the range gives correct stitched results at the change boundary (`rate` across it). |
 | Format | Decoder differential tests against parquet-java. Interop reads of the labels files with DuckDB/pyarrow. Lockstep alignment. Window counts 1, 3 and 6 mixed within a query. Uncompressed and zstd cells. |
+| Cell offsets | For every row, `[s_off, s_off+4+s_len)` equals the cell parquet-java decodes for that row, including null cells, page and row-group boundaries. Fetches for random slices and filters return exactly the matched cells. A corrupted offset is detected by the length-prefix check. zstd files take the page fallback. |
 | Equivalence | In tests, staging and Phase 1 vetting partitions, Cassandra DS and S3 paths return identical results across schemas and functions, including across midnight |
 | Limits | Each G-check rejects before the IO it claims to precede (IO counters) |
 | Elasticity | Changing N at runtime gives identical results |
@@ -1471,7 +1509,7 @@ written days. Tune N, the per-resolution window counts, fan-out overrides and th
 | O-14 | Audit the planner and coordinator for assumptions that DS `numShards` == raw `numShards` | P5 |
 | O-15 | Is the `SeriesHashing` bucket distribution uniform on real data, and how much skew do coarse target schemas cause (§7.5)? Check with the bucket-size histogram. | P2 validation |
 | O-16 | Range-aware fan-out (fewer leaves for long ranges, §18.5): adopt after measuring latency vs request count in P6? | Evaluate in P6 |
-| O-19 | **Chunk page granularity vs leaf slices.** `c_<w>` is OPTIONAL PLAIN, so a leaf must read a page from its start (definition levels, length prefixes). With 1 MiB pages, leaves whose slices are smaller than a page fetch the same pages. Options: cut pages at bucket-range boundaries, make `c_<w>` REQUIRED, store per-row cell offsets. | Open; revisit |
+| O-19 | Chunk page granularity vs leaf slices | **Resolved: per-row cell offsets (D25).** Rejected alternatives: cutting pages at bucket-range boundaries (ties the layout to N; multiplies chunk pages and the offset index every pod caches) and REQUIRED cells (unnecessary once offsets are stored). |
 
 ### Deferred
 1. **Cross-DC repair** (D14). Either dedupe both DCs' raw data then downsample once, or merge regions'
