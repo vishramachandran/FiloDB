@@ -8,7 +8,7 @@
 ## Table of Contents
 
 1. [Summary](#1-summary)
-2. [Goals, Non-Goals, Guardrails](#2-goals-non-goals-guardrails)
+2. [Motivation, Goals, Non-Goals, Guardrails](#2-motivation-goals-non-goals-guardrails)
 3. [Decision Log](#3-decision-log)
 4. [Background: Today's Downsample Path](#4-background-todays-downsample-path)
 5. [Background: Cortex Parquet Design](#5-background-cortex-parquet-design)
@@ -52,13 +52,14 @@ flowchart LR
     Q0[shard 0<br/>buckets 0-7] --- Q1[shard 1<br/>buckets 8-15] --- Q31[... shard 31<br/>buckets 248-255]
   end
   S3 --> DS
-  P[Planner<br/>LongTimeRangePlanner + DS planner] -->|2^s leaves per query,<br/>each a bucket range| DS
+  P[Planner<br/>LongTimeRangePlanner + DS planner] -->|N leaves per query,<br/>each a bucket range| DS
 ```
 
 - **Writer.** A daily Spark job reads one UTC day of raw data from Cassandra. It:
   1. scans the ingestion-time index for part keys;
-  2. computes each series' **`partitionKeyHash`** (target-schema-aware) and **`shardKeyHash`**, plus a
-     **bucket** = top 8 bits of `fmix32(partitionKeyHash)`;
+  2. computes each series' **colocation hash** with the new DS-owned `SeriesHashing` v1 (§7.1), which is
+     target-schema-aware and independent of the gateway's ingestion hashes, plus a **bucket** = its top 8
+     bits;
   3. plans files per (ws, ns) and sorts by `(ws, ns, metric, bucket, labels)`;
   4. reads raw chunks in that order and downsamples all resolutions;
   5. writes one **labels** Parquet file and one **chunks** Parquet file per resolution, row-aligned.
@@ -68,13 +69,21 @@ flowchart LR
     are one contiguous range. Finding that range is a binary search over a tiny sorted column, with no
     per-row hashing.
   - Leaves fetch only their slice, in coalesced range GETs.
-  - Changing N or the per-tenant fan-out requires **no data rewrite**.
+  - Changing N requires **no data rewrite**.
 - **Query engine.** Unchanged below `scanPartitions`. Each leaf hands one `ReadablePartition` per series,
   spanning all days, to `RawDataRangeVector` and the range functions.
 
 ---
 
-## 2. Goals, Non-Goals, Guardrails
+## 2. Motivation, Goals, Non-Goals, Guardrails
+
+**Motivation**
+- **Index cost.** The downsample cluster's Lucene index is expensive to build and to store, and every DS
+  pod rebuilds and holds it for the full retention.
+- **No time bucketing of the index.** The Cassandra part-key tables aren't time-bucketed. Bootstrap,
+  refresh and lookups scale with all series in retention, not with the query's time range.
+- **Storage cost.** PVC-backed storage (Cassandra DS and the Lucene index volumes) costs more than object
+  storage for cold, long-retained data.
 
 **Goals**
 - Vet the design with **dual-write in a few production partitions**, then store downsampled data in S3
@@ -82,8 +91,9 @@ flowchart LR
 - Query latency competitive with today for dashboards, and better for long ranges.
 - Bounded memory and IO per query, with fail-fast before the bulk of the IO.
 - No changes to the engine below `scanPartitions`.
-- **Elastic query parallelism.** The query shard count and per-tenant fan-out are configuration, not
-  data layout.
+- **Elastic query parallelism.** The query shard count is configuration, not data layout.
+- **A clean series hash.** The DS store defines its own versioned, language-independent hash instead of
+  inheriting the gateway's ingestion hashes (§7.1).
 
 **Non-goals (v1)**
 - Cutting existing partitions over from Cassandra DS to the object store (routing between stores,
@@ -121,21 +131,22 @@ flowchart LR
 | D6 | **Dual-write in a few production partitions** to vet architecture and performance; then object-store DS **for new Mosaic partitions only**. Cutover of existing partitions is a separate, later effort. | Decided |
 | D7 | Job runs once a day | Decided |
 | D8 | Time windows configurable per resolution; code not coupled to the count | Decided |
-| D9 | **Query shards are decoupled from ingestion shards.** Work is divided by `partitionKeyHash` buckets, and both hashes are stored. | Decided |
+| D9 | **Query shards are decoupled from ingestion shards.** Work is divided by buckets of the DS colocation hash (D24); no ingestion hash is stored or reproduced. | Decided |
 | D10 | `DownsamplePartKeyIndexReader` async read-only trait | Decided |
 | D11 | Abstract base class for the downsample shard | Decided |
 | D12 | Long-range: per-day IO parallelism in v1; planner time-slicing later | Decided |
 | D13 | Metadata queries return empty on the S3 shard in v1 | Decided |
 | D14 | Cross-DC repair is a separate iteration | Decided |
 | D15 | All metadata tails cached on local disk | Decided |
-| D16 | Sort key `(ws, ns, metric, bucket, canonicalLabels)`; `bucket = fmix32(partitionKeyHash) >>> (32−B)` | Decided |
-| D17 | Leaf execution pod chosen by `shardKeyHash` within the leaf's shard range; per-tenant DS spread | Decided |
+| D16 | Sort key `(ws, ns, metric, bucket, canonicalLabels)`; `bucket = colocHash >>> (64−B)` | Decided |
+| D17 | Leaf *i* covers query shard *i* and executes on that shard's owner | Decided |
 | D18 | Query shard count **N = 32**; bucket bits **B = 8** (max 256 query shards without a rewrite) | Decided |
 | D19 | Overflow column physical type: **Parquet `MAP<string,string>`** | Decided |
 | D20 | **Combined cell**: all FiloDB chunk columns of a series (info + every vector) in **one Parquet column per window** | Decided |
 | D21 | Chunk data **uncompressed by default**; `zstd` selectable per dataset | Decided |
 | D22 | **3 windows per day (8h) by default**, configurable per resolution (any divisor of 24h) | Decided |
-| D23 | **Full fan-out by default** (`ds-spread = log2(N)`); per-tenant overrides for smaller fan-out | Decided |
+| D23 | **Full fan-out**: every query goes to all N query shards, as raw queries go to all ingestion shards today. Per-namespace fan-out isn't deployed today and isn't in v1. | Decided |
+| D24 | **`SeriesHashing` v1**: a new DS-owned colocation hash, XXH64 over sorted, length-prefixed label key/value bytes, target-schema-aware, versioned per file. Shared only by the Spark job and the DS planner; no parity with the gateway. | Decided |
 
 ---
 
@@ -160,17 +171,23 @@ Facts that shape this design (citations in Appendix B):
     `rawScannedBytes` = 200 MB in `RawDataRangeVector`.
 - **Chunk reads.** `scanPartitions` does one Cassandra read per series. Resolution choice: the finest
   resolution whose TTL covers the query start.
-- **Shards and hashes.**
-  - Raw ingestion uses 256 shards with spread fixed at 8:
-    `ingestionShard = (shardKeyHash & shardMask) | (partitionKeyHash & partMask)`. With spread 8 the
-    shard comes entirely from `partitionKeyHash`, and every query fans out to all 256 shards
-    (`ShardMapper.scala:93-131`).
+- **Shards and hashes (raw ingestion; the DS store does not reuse these, §7.1).**
+  - Raw ingestion uses 256 shards, and every query fans out to all of them. Production runs with spread 8
+    (the repo default is `spread-default = 1`): `ingestionShard = (shardKeyHash & shardMask) |
+    (partitionKeyHash & partMask)`, so the shard comes entirely from `partitionKeyHash`
+    (`ShardMapper.scala:93-131`). Per-namespace spread overrides exist but aren't deployed.
   - `shardKeyHash` = hash(`_ws_`, `_ns_`, metric). The metric is omitted when a target schema excludes
     it (`RecordBuilder.scala:308-327`).
-  - `partitionKeyHash` hashes **only the target-schema labels** (plus the non-metric shard keys) when a
-    target schema applies, and otherwise all non-shard-key tags except `le`
-    (`RecordBuilder.scala:338-357`, `InputRecord.scala:668`). With a target schema, the planner routes to
-    a single shard (`SingleClusterPlanner.scala:416`).
+  - `partitionKeyHash` has **several inconsistent implementations**:
+    - Prometheus input records: `combineHashExcluding` over sorted key/value hashes, excluding `le`
+      (`InputRecord.scala:668`);
+    - another record type: Scala `tags.hashCode` (`InputRecord.scala:817`);
+    - Influx: its own hash (`InfluxRecord.scala:74`);
+    - the planner's target-schema path: `RecordBuilder.partitionKeyHash`, which hashes **values only**
+      and, without a target schema, iterates an unsorted `Map` (`RecordBuilder.scala:338-357`).
+  - With a target schema, the planner routes to a single shard (`SingleClusterPlanner.scala:416`).
+  - A Spark job that sees only part keys can't faithfully reproduce these hashes, which is why the DS
+    store defines its own (§7.1).
 - **Serialization.** `PartLookupResult` is protobuf-serialized (`ProtoConverters.scala:744-768`).
 - **Chunk job.** It splits by Cassandra token range (index scan, then `IN` batches of 250) and has no
   notion of shard.
@@ -219,7 +236,7 @@ shard's slice contiguous (§7, X16).
 |---|---|---|---|
 | X1 | Files per tenant block | Files per (day, ws, ns); small namespaces packed per ws | ws/ns pruning by path and manifest; delete by prefix |
 | X2 | One column per label name | Standard + **top X** (100) + `always-columnar` + **overflow map** | Bounded footers; no series dropped |
-| X3 | `s_series_hash` | `s_part_hash` + `s_shard_key_hash` + `s_bucket` + `s_schema`; part key rebuilt | Query sharding, target-schema routing, later re-sharding |
+| X3 | `s_series_hash` | `s_coloc_hash` (64-bit `SeriesHashing` v1) + `s_bucket` + `s_schema`; part key rebuilt | Query sharding, target-schema routing, later re-sharding |
 | X4 | One blob per window (all encodings) | **Same idea**: one combined cell per window holding FiloDB `BinaryVector`s for all of the series' columns (D20) | One GET per window per slice |
 | X5 | 8h windows, 4 columns per 24h (the 4th is an inclusive-loop artifact covering only `maxT`) | **3 × 8h half-open windows** by default (same 8h duration, no near-empty 4th column), configurable per resolution, chunks cut at boundaries | Same window duration as Cortex; one fewer GET per full day |
 | X6 | One chunks file | One per resolution | Per-resolution TTL and IO isolation |
@@ -232,7 +249,7 @@ shard's slice contiguous (§7, X16).
 | X13 | Whole shard result in memory | Streaming per series, bounded budget | Memory |
 | X14 | Stateless queriers | Shard ownership for cache affinity, but **any pod can serve any range** | Locality plus elasticity |
 | X15 | Schema computed from the TSDB index | Computed from **part keys** (stats pass) before any chunk is read | Same principle |
-| X16 | Vertical sharding (experimental, off by default): a per-query hash of grouping labels, applied after label materialization, so every shard repeats the label phase and reads scattered chunk pages | **Fixed write-time hash bucket in the sort key**: each shard reads only its contiguous slice of label *and* chunk pages. Partial aggregates merge across leaves, so no query-dependent hash is needed. | ~1/N label IO and 1× chunk bytes per query, vs N× in Cortex (§18.5) |
+| X16 | Vertical sharding (experimental, off by default): a per-query hash of grouping labels, applied after label materialization, so every shard repeats the label phase and reads scattered chunk pages | **Fixed write-time hash bucket in the sort key**: each shard reads only its contiguous slice of label *and* chunk pages. Partial aggregates merge across leaves, so no query-dependent hash is needed. | ~1/N label IO per shard, with no repeated label phase. Chunk bytes stay near 1× only when slices are much larger than a chunk page (O-19). |
 
 ---
 
@@ -242,28 +259,55 @@ shard's slice contiguous (§7, X16).
 
 - The **raw cluster** keeps 256 ingestion shards. The **downsample cluster** has its own **N query
   shards** (default 32) and its own pod count.
-- No shard number is stored in the data. Every row carries two hashes, and a **bucket** derived from
-  them, which places it in a fixed bucket space:
+- No shard number is stored in the data. Every row carries a **colocation hash** and a **bucket**
+  derived from it, which places the row in a fixed bucket space.
+- **The DS store owns its hash.** The gateway's ingestion hashes are not reused, reproduced or checked
+  (§4 lists their inconsistencies). The colocation hash is a new, forward-looking function, shared only
+  by the two components whose agreement correctness depends on:
+  - the Spark job, which stores it;
+  - the DS planner, which recomputes it for target-schema routing.
+
+  Both live in `filodb.core.sharding.SeriesHashing`. The data never depends on the raw topology or on
+  the gateway's hash code.
+
+**`SeriesHashing` v1 specification** (frozen per version; checked-in test vectors)
 
 ```
-partHash  = partitionKeyHash(series, targetSchema(ws, ns, day))     // gateway function; target-schema-aware
-skHash    = shardKeyHash(ws, ns, metric, targetSchema)              // gateway function
-h         = fmix32(partHash)                                        // Murmur3 finalizer: uniform bits, independent of
-                                                                    // the low bits raw uses for ingestion shards
-bucket    = h >>> (32 − B)                                          // B = 8 → 256 buckets
+input:  the series' labels L, including _ws_, _ns_ and the metric under the dataset's metric column name
+        the target schema T effective for (ws, ns) on the day (time-versioned config, as today)
+
+colocLabels(L) =
+  if T non-empty and L contains every label of K = {_ws_, _ns_} ∪ T :  K
+  else                                                             :  keys(L) − excludedLabels   // default {le}
+
+canonical(S) = concat over k in S, sorted by unsigned UTF-8 bytes of k:
+                 uvarint(len(k)) ‖ k ‖ uvarint(len(v)) ‖ v          // v = L(k) as UTF-8
+
+colocHash = XXH64(canonical(colocLabels(L)), seed = 0x46494C4F44535631)   // "FILODSV1"
+bucket    = colocHash >>> (64 − B)                                         // B = 8 → 256 buckets
 ```
 
-- **Two hashes, two roles:**
-  - `partHash`, through the bucket, decides **where a row sits**, and therefore which query shard reads
-    it.
-  - `skHash` decides **which pod executes** a leaf that covers several shards (§7.4).
-- **Target-schema colocation is preserved for every N.** Series with equal target-schema label values
-  have equal `partHash`, so the same bucket, so the same query shard, whatever N and the fan-out are.
-- **The raw ingestion shard is derivable at any time:**
-  `ShardMapper.ingestionShard(skHash, partHash, spread = 8)` over 256 shards. The data never depends on
-  the raw topology.
-- **One shared implementation** (`filodb.core.sharding.PartitionHashing`) is used by the gateway, the
-  Spark job and the planner. That guarantees the stored hashes and the planner's computed hashes agree.
+- **What it fixes, compared with the ingestion hashes:**
+  - **Keys and values** are both hashed, so `{a="x"}` and `{b="x"}` differ.
+  - **Canonical order**: sorted by key bytes, with no dependence on `Map` iteration order or the Scala
+    version.
+  - **Unambiguous encoding**: length-prefixed, so no two label sets serialize to the same bytes.
+  - **One function for every input format** (Prometheus, Influx, histograms). It works from the part
+    key, so the job can compute it from part keys alone.
+  - **64 bits**, well mixed, so the top B bits are directly usable and no extra finalizer is needed.
+  - **Language-independent**: XXH64 is already on the classpath (`BinaryRegion.hasher64`, lz4-java),
+    and Rust and Python tools can reimplement it from this spec.
+- **Colocation semantics** (the only behavior carried over from raw):
+  - **Target schema**: series with equal values for `{_ws_, _ns_} ∪ T` share a bucket, so they land on
+    the same query shard for every N. Joins and aggregations across those series then need no shuffle.
+    The metric is part of the key only if T lists it, so a target schema without the metric colocates
+    different metrics of the same resource.
+  - **Histogram buckets**: without a target schema, `le` is excluded, so all buckets of a Prometheus
+    histogram share a bucket and leaf-level `histogram_quantile` stays correct. `excludedLabels` is
+    dataset config, recorded per file.
+- **Versioning.** `filodb.hash.version` (footer) and `DayManifest.hashVersion` record the function
+  version. A future v2 applies to new days only. The planner handles a version change inside a query
+  range the same way as a target-schema change (§7.5): it splits in time and stitches.
 
 ### 7.2 Layout: bucket inside the metric run
 
@@ -281,8 +325,8 @@ file:  … | metric = http_requests ──────────────�
   are aligned.
 - **Changing N** is a planner and cluster configuration change. No data is rewritten.
 - If N > 2^B for some file (old files with a smaller B), shards share buckets. The reader then adds a
-  per-row check on `fmix32(s_part_hash)` within the shared bucket. That is slower but correct. B is
-  recorded per file.
+  per-row check on the next bits of `s_coloc_hash` within the shared bucket. That is slower but correct.
+  B is recorded per file.
 
 ### 7.3 Finding a shard's slice (no per-row hashing)
 
@@ -301,57 +345,53 @@ Without the bucket in the sort key, every shard would read all of a run's label 
 per row. Its rows would also be scattered across every chunk page, so every shard would fetch every page.
 Sorting by bucket turns that into a 1/N slice.
 
-### 7.4 Per-tenant fan-out (DS spread) and leaf routing
+### 7.4 Fan-out and leaf routing
 
 ```
-s   = dsSpread(ws, ns)            // per-tenant override, 0 ≤ s ≤ n; DEFAULT n = log2(N) = 5 → fan out to all shards (D23)
-L   = 2^s leaves per query
-leaf i (0 ≤ i < L) covers query shards [i·N/L, (i+1)·N/L)  →  one contiguous bucket range
-leaf i executes on owner of shard  i·N/L + (fmix32(skHash) mod (N/L))
+leaf i (0 ≤ i < N) covers query shard i  →  buckets [i·2^(B−n), (i+1)·2^(B−n))  →  executes on shard i's owner
 ```
 
 ```mermaid
 flowchart TB
-  subgraph Large["Large tenant: s = 5 → 32 leaves"]
-    LQ[query] --> LL0[leaf 0: buckets 0-7 → shard 0]
-    LQ --> LL1[leaf 1: buckets 8-15 → shard 1]
-    LQ --> LL31[... leaf 31: buckets 248-255 → shard 31]
-  end
-  subgraph Small["Small tenant: s = 1 → 2 leaves"]
-    SQ[query] --> SL0["leaf 0: buckets 0-127<br/>runs on shard (skHash mod 16)"]
-    SQ --> SL1["leaf 1: buckets 128-255<br/>runs on shard 16 + (skHash mod 16)"]
-  end
+  Q[query] --> L0[leaf 0: buckets 0-7 → shard 0]
+  Q --> L1[leaf 1: buckets 8-15 → shard 1]
+  Q --> L31[... leaf 31: buckets 248-255 → shard 31]
 ```
 
-- **Small tenants issue fewer leaves, so fewer GETs.** A 50-series metric doesn't cost 32 GETs per day.
-- **Placement within the range depends on `skHash`.** Different tenants and metrics with small fan-out
-  then land on different pods rather than piling onto shard 0's pod. The pod still owns part of the
-  range, so its caches stay useful.
+- **Full fan-out (D23).** Every query goes to all N query shards, as raw queries go to all 256
+  ingestion shards today. Per-namespace spread overrides exist in FiloDB but aren't deployed, and the DS
+  path doesn't add one in v1. The only narrowing is target-schema single-leaf routing (§7.5).
 - **Any pod can read any file.** Shard ownership is only about cache affinity, and ownership and
   failover use `ShardMapper` as today (N shards).
 - **Leaf plan.** `MultiSchemaPartitionsExec` gains `bucketRange: Option[(Int, Int)]`, serialized in
-  `ProtoConverters`, with the executing shard as its `shard`. The Cassandra path ignores the field.
+  `ProtoConverters`, with the executing shard as its `shard`. The Cassandra path ignores the field. A
+  range wider than one shard is allowed, which leaves room for range-aware fan-out later (O-16).
 
 ### 7.5 Target schema
 
-- **Single-leaf routing.** When a query pins every target-schema label with Equals, the planner:
-  1. computes `partHash` and the bucket with `PartitionHashing`;
+- **Single-leaf routing.** When a query pins every label of `{_ws_, _ns_} ∪ T` with Equals, the
+  planner:
+  1. builds those labels from the filters and computes `colocHash` and the bucket with `SeriesHashing`,
+     using the hash version recorded for the days in range;
   2. dispatches **one leaf** covering that bucket's shard.
 
   This is the DS analogue of `SingleClusterPlanner.scala:416`.
 - **Record the target schema per day.** Target schemas are time-versioned config. The Spark job loads the
-  same provider as the gateway and planner, and records per (ws, ns) per day the target-schema labels
+  same target-schema provider as the planner, and records per (ws, ns) per day the target-schema labels
   and version it used (`NsEntry.targetSchema`, footer `filodb.target.schema`).
-- **A target-schema change inside a query's range.** A series' `partHash`, and so its bucket, can differ
-  between days. That would split the series across leaves: two range vectors with the same key, and
-  wrong window results at the boundary.
-  - Fix: the planner **splits the query in time at each change point** that falls inside the range.
-    Within each segment all days share one bucketing, so each segment is planned normally, and the
-    segments are **stitched** with `StitchRvsExec`, with lookback handled as `LongTimeRangePlanner`
-    already does for the raw/DS boundary.
+- **A target-schema change inside a query's range.** A series' `colocHash`, and so its bucket, can
+  differ between days. That would split the series across leaves: two range vectors with the same key,
+  and wrong window results at the boundary.
+  - Fix: the planner **splits the query in time at each change point** that falls inside the range. The
+    same applies to a hash-version change (§7.1). Within each segment all days share one bucketing, so
+    each segment is planned normally, and the segments are **stitched** with `StitchRvsExec`, with
+    lookback handled as `LongTimeRangePlanner` already does for the raw/DS boundary.
   - Changes are rare, so this costs little.
   - **To verify:** how the raw cluster handles the same case today (O-13). If it already has a
     mechanism, reuse it.
+- **Known risk: bucket skew.** Colocation is the point of a target schema, so every series sharing
+  `{_ws_, _ns_} ∪ T` values is in one bucket. A coarse target schema on a large metric puts all of it on
+  one query shard, however large N is. The bucket-size histogram tracks this (O-15).
 
 ### 7.6 Choosing N (D18: N = 32, B = 8)
 
@@ -435,6 +475,7 @@ message WsSection { string ws = 1; uint32 firstEntry = 2; uint32 numEntries = 3;
 message DayManifest {
   string dataset = 1; string day = 2; string generation = 3; uint32 formatVersion = 4;
   uint32 bucketBits = 5; map<string, WindowConfig> windowsPerRes = 6; string cellLayout = 7;   // "combined" (v1); kept for format evolution
+  uint32 hashVersion = 10; repeated string hashExcludedLabels = 11;                           // SeriesHashing (§7.1)
   repeated WsSection wsSections = 8; repeated NsEntry entries = 9;
 }
 ```
@@ -476,9 +517,8 @@ generation.
 | `l__ws_` | UTF8 | REQ | RLE_DICT | zstd | ✓ | | Constant within ws |
 | `l__ns_` | UTF8 | REQ | RLE_DICT | zstd | ✓ | | Constant in own files |
 | `l__metric_` | UTF8 | REQ | RLE_DICT | zstd | ✓ (64 B) | ✓ | Sort key |
-| `s_bucket` | INT32 (logical INT16) | REQ | RLE_DICT | zstd | ✓ | | `fmix32(s_part_hash) >>> (32−B)`. Sorted within a metric run, so ≈ 0 bytes. Slice directory (§7.3). |
-| `s_part_hash` | INT32 | REQ | PLAIN | zstd | ✗ | | Target-schema-aware `partitionKeyHash` |
-| `s_shard_key_hash` | INT32 | REQ | RLE_DICT | zstd | ✗ | | `shardKeyHash`. Constant per metric (or per ns when the target schema excludes the metric), so ≈ 0 bytes. |
+| `s_bucket` | INT32 (logical INT16) | REQ | RLE_DICT | zstd | ✓ | | `s_coloc_hash >>> (64−B)`. Sorted within a metric run, so ≈ 0 bytes. Slice directory (§7.3). |
+| `s_coloc_hash` | INT64 | REQ | PLAIN | zstd | ✗ | | `SeriesHashing` v1 colocation hash (§7.1). Used for the per-row fallback when N > 2^B and for future re-bucketing. |
 | `l_<label>` × (top X ∪ always-columnar) | UTF8 | OPT | RLE_DICT | zstd | ✓ | if NDV ≥ `bloom-min-ndv` | Dedicated labels |
 | `l__other` | **MAP\<UTF8,UTF8\>** (D19) | OPT | RLE_DICT on key and value | zstd | ✗ | ✓ value (and key) | Overflow labels |
 | `s_col_indexes` | BYTE_ARRAY bitmap | REQ | RLE_DICT (falls back to PLAIN) | zstd | ✗ | | Bit *i* set means dedicated column *i* is present. Decides which columns to read and which fields go into the part key. |
@@ -578,7 +618,7 @@ counts mix transparently.
 - There are **no secondary sort labels**. They would fragment each shard's slice into one range per
   label value.
 - Within a bucket, rows stay in label order, which keeps compression and dictionary locality.
-- The order is stable across days for a series as long as its `partHash` is stable. A target-schema
+- The order is stable across days for a series as long as its `colocHash` is stable. A target-schema
   change is the only exception, and it is handled by the time split in §7.5.
 
 ### 9.5 Row groups, pages, footer metadata
@@ -596,7 +636,7 @@ counts mix transparently.
 |---|---|
 | Format and identity | `filodb.format.version`, `filodb.dataset`, `filodb.generation`, `filodb.writer` |
 | Time | `filodb.day.start.ms`, `filodb.day.end.ms`, `filodb.windows` (per resolution), `filodb.resolutions` |
-| Layout | `filodb.bucket.bits`, `filodb.hash.mixer` (`fmix32`), `filodb.cell.layout` (`combined`; reserved for evolution), `filodb.data.compression`, `filodb.sort.columns` |
+| Layout | `filodb.bucket.bits`, `filodb.hash.version` (`1`), `filodb.hash.excluded.labels`, `filodb.cell.layout` (`combined`; reserved for evolution), `filodb.data.compression`, `filodb.sort.columns` |
 | Rows | `filodb.labels.row.count` (labels and chunks asserted equal), `filodb.ns` (`[{ws, ns, rowStart, rowCount, rgStart, rgCount}]`) |
 | Labels and schema | `filodb.target.schema` (per ns), `filodb.label.catalog` (dedicated in ordinal order, with counts and NDV; overflow names with counts), `filodb.schemas` |
 | Stats and lineage | `filodb.samples.total`, `filodb.chunk.bytes.total`, `filodb.lineage` |
@@ -623,7 +663,7 @@ Readers support format versions N and N−1.
 flowchart TB
   subgraph S1["Stage 1 - index scan (map, per token split)"]
     A1[scan ingestion_time_index<br/>for day D] --> A2[distinct part keys]
-    A2 --> A3[decode labels, schema, ws, ns, metric<br/>partHash, skHash with target schema of D<br/>bucket = fmix32 partHash top B bits<br/>allow/block + per-series guardrails]
+    A2 --> A3[decode labels, schema, ws, ns, metric<br/>colocHash via SeriesHashing with target schema of D<br/>bucket = top B bits of colocHash<br/>allow/block + per-series guardrails]
   end
   subgraph S2["Stage 2 - plan (reduce on part keys only)"]
     B1[group by ws, ns:<br/>series count, label-name counts,<br/>schemas, metric distribution] --> B2[file plan: own vs packed per ws,<br/>spill parts at metric boundaries,<br/>top-X labels, bloom columns,<br/>rows per row group]
@@ -651,9 +691,10 @@ Only part keys (~0.2–1 KB each) are shuffled. Raw chunks are read once, by the
 - Uses the existing token-range splits.
 - Runs `scanPartKeysByIngestionTimeNoAsync` over `[D − widen, D+1 + widen]`, then removes duplicates.
 - For each part key, it decodes the metric, the tags, the schema ID (→ DS schema), ws and ns.
-- `partHash` and `skHash` come from `PartitionHashing` with the **target schema effective for (ws, ns)
-  on day D**. The job loads the same time-versioned target-schema provider as the gateway and planner.
-- `bucket` and `sortKey` are computed from those.
+- `colocHash` comes from `SeriesHashing` (§7.1), computed from the part key's labels with the **target
+  schema effective for (ws, ns) on day D**. The job loads the same time-versioned target-schema provider
+  as the planner.
+- `bucket` and `sortKey` are computed from it.
 - Allow/block filters and the per-series label guardrails apply here, so rejected series never cost a
   chunk read.
 
@@ -687,7 +728,7 @@ Only part keys (~0.2–1 KB each) are shuffled. Raw chunks are read once, by the
 | Row or byte caps exceeded | Spill to the next part at a metric boundary |
 | Series has > 128 labels, a value > 4 KiB, or > 16 KiB of labels | **Not downsampled.** `ds_series_rejected{reason}` metric plus a `_rejects/` entry. |
 | Rebuilt part key ≠ original | Count, sample and write anyway during dual-write vetting; can be made fatal later |
-| `PartitionHashing` result ≠ the gateway's (sampled check against raw part-key tables, using the ingestion shard derived from the hashes) | Alert. Correctness depends on planner/job hash parity, which is guaranteed by sharing code; the gateway check is defense in depth. |
+| Bucket skew: a bucket's share of a file's rows far above 1/2^B (typically a coarse target schema, §7.5) | `ds_bucket_skew` metric and a job-report entry; no change to the data |
 
 ### 10.5 Stage 4: read, downsample, write
 
@@ -965,24 +1006,24 @@ classDiagram
   - A DS "shard" is a unit of ownership (cache affinity) plus a default bucket range.
   - `ShardMapper` for the DS dataset uses `numShards = N` (e.g. 32), with assignment and failover as
     today.
-  - A leaf may cover a bucket range wider than its executing shard (small fan-out, §7.4). The executing
-    pod reads files directly, so no data movement is involved.
+  - A leaf may cover a bucket range wider than its executing shard (reserved for range-aware fan-out,
+    O-16). The executing pod reads files directly, so no data movement is involved.
 - **Wiring.**
   - `ObjectStoreDownsampledTSStoreFactory` is selected by `filodb.store-factory`, with no Cassandra
     dependency once data-shape stats move to the job (O-7).
-  - The DS dataset config gets its own `num-shards` and `dsSpread` provider, independent of raw.
+  - The DS dataset config gets its own `num-shards`, independent of raw.
 
 **Planner changes**
 
 | Change | Where |
 |---|---|
-| DS cluster `numShards = N`; leaves = `2^dsSpread(ws, ns)` bucket ranges; executing shard chosen by `skHash` | DS `SingleClusterPlanner` instance (§7.4) |
-| Target-schema single-leaf routing via `PartitionHashing` | same (§7.5) |
-| Time split + stitch at target-schema change points inside the range | same (§7.5) |
+| DS cluster `numShards = N`; one bucket-range leaf per query shard (full fan-out) | DS `SingleClusterPlanner` instance (§7.4) |
+| Target-schema single-leaf routing via `SeriesHashing` | same (§7.5) |
+| Time split + stitch at target-schema and hash-version change points inside the range | same (§7.5) |
 | `latestDownsampleTimestampFn` = last committed day | `LongTimeRangePlanner` |
 | Audit for any assumption that DS `numShards` equals raw `numShards` | planners, `ShardMapper` users (O-14) |
 | Per-partition DS store type: in an object-store partition, `LongTimeRangePlanner`'s downsample planner uses the settings above. No routing between Cassandra DS and object store inside a partition in v1. | per-partition config (§16) |
-| Sampled shadow dispatch of downsample leaves to the object-store DS cluster in dual-write vetting partitions (results compared, never returned) | DS planner, vetting partitions only (§16) |
+| Sampled shadow execution of the **whole downsample subtree** of a query against the object-store DS cluster in dual-write vetting partitions (results compared, never returned) | `LongTimeRangePlanner`, vetting partitions only (§16) |
 
 ---
 
@@ -1045,8 +1086,8 @@ including at least one large partition.
 flowchart LR
   RAW[(Raw Cassandra)] --> CJ[6h Cassandra DS jobs<br/>unchanged] --> CDS[(Cassandra DS)] --> CDC[Cassandra DS cluster<br/>SERVES queries]
   RAW --> OJ[Daily object-store job] --> S3[(S3 bucket)] --> ODC[Object-store DS cluster<br/>N = 32, shadow only]
-  PL[DS planner] -->|all leaves| CDC
-  PL -.->|sampled shadow leaves,<br/>results compared, not returned| ODC
+  PL[LongTimeRangePlanner<br/>DS portion of the query] -->|serves| CDC
+  PL -.->|sampled: same DS subtree,<br/>results compared, not returned| ODC
 ```
 
 - **Writes.**
@@ -1055,9 +1096,17 @@ flowchart LR
     Cassandra read load for downsampling in these partitions.
 - **Reads.**
   - **Cassandra DS keeps serving every query, so users see no change.**
-  - An object-store DS cluster is deployed in the partition. The DS planner sends a configurable sample of
-    downsample leaves to it as shadow requests and compares asynchronously: series count, sample count,
-    value checksums, latency, S3 requests and bytes. Shadow results are never returned.
+  - An object-store DS cluster is deployed in the partition. For a configurable sample of queries,
+    `LongTimeRangePlanner` also plans the **downsample portion of the query** against the object-store
+    DS cluster and runs it as a shadow. It compares the two subtree outputs asynchronously: series count,
+    sample count, value checksums, latency, S3 requests and bytes. Shadow results are never returned.
+  - **Why the whole subtree, not individual leaves.** Cassandra DS leaves cover ingestion shards (the
+    gateway hash). Object-store leaves cover bucket ranges of `SeriesHashing` (§7.1). A leaf on one side
+    has no counterpart on the other, so only the subtree output is comparable.
+  - **Compare committed days only.** Cassandra DS refreshes every 6h, the object store daily. The shadow
+    plan clamps both sides to the object store's last committed day.
+  - **Expected, explained mismatches:** series rejected by the writer's label guardrails (§10.4) exist
+    only in Cassandra DS. They are reported by reason and excluded from the mismatch rate.
 - **Offline validation.** `ParquetDsValidator` compares part keys, series sets and decoded samples against
   Cassandra DS for sampled days.
 - **Load tests on real data.** The P6 burst gate (10 QPS of 30-day dashboards for 5 minutes on freshly
@@ -1087,8 +1136,8 @@ cluster. Optionally keep dual-writing them to build S3 history for the later cut
   - no Cassandra DS keyspace or cluster.
 - **Query routing across partitions doesn't change.** `MultiPartitionPlanner` already sends each
   partition's work to that partition. Inside an object-store partition, `LongTimeRangePlanner` points its
-  downsample planner at the object-store DS cluster, using its own `num-shards`, bucket-range leaves and
-  DS spread (§13).
+  downsample planner at the object-store DS cluster, using its own `num-shards` and bucket-range leaves
+  (§13).
 - **No Cassandra DS to compare against.** Production correctness relies on the in-job self-check: for a
   sample of series, the job re-reads the written cells and compares them with the values it downsampled
   from raw (`ds_selfcheck_mismatch`).
@@ -1158,15 +1207,16 @@ small `s_bucket` and metric pages it needs to locate them.
 ### 18.4 S3 GETs per query (warm label cache, combined cells, 3 windows)
 
 **Per leaf, per day file:** one GET per **window touched**, since each window is its own Parquet column
-chunk and a leaf's slice of it is one contiguous range. Fully covered days touch 3 windows; the edge
-days of a range touch 1–3. Cold label slices add about 1–3 GETs.
+chunk and a leaf's slice of it is one contiguous row range. This assumes slices are page-aligned (O-19).
+Fully covered days touch 3 windows; the edge days of a range touch 1–3. Cold label slices add about 1–3
+GETs.
 
-| Query (single ws/ns) | Full fan-out (32 leaves, D23 default) | Small tenant override, s = 2 (4 leaves) |
-|---|---|---|
-| 8 hours | ~32–64 | ~4–8 |
-| 1 day | ~100–130 | ~12–16 |
-| 7 days | **~670–750** | ~85–95 |
-| 30 days | **~2.9k–3k** | ~360–380 |
+| Query (single ws/ns) | Full fan-out (32 leaves, D23) |
+|---|---|
+| 8 hours | ~32–64 |
+| 1 day | ~100–130 |
+| 7 days | **~670–750** |
+| 30 days | **~2.9k–3k** |
 
 | Load | GET/s (cell-wide) | Per day prefix | Per pod (32 pods) | Cost per month per cell |
 |---|---|---|---|---|
@@ -1186,13 +1236,18 @@ GET/s; ~0.9k used).
 - If long-range GET cost dominates in production, set `windows."5m".count = 1` for the coarse resolution
   only. Long-range queries use it anyway, so this is a config change for new days.
 
-### 18.5 Comparison with Cortex (same tenant, same parallelism)
+### 18.5 Comparison with Cortex (same tenant)
 
 **Model.**
 - **Query:** one metric in one namespace, about 2k matching series, full-day coverage.
 - **Cortex:** one 24h block per day with one Parquet shard, one column per label name, memcached subrange
-  caches, shard-handle cache warm (Appendix A). FiloDB uses the layout in this doc.
-- **Source:** the numbers are modelled from both code bases, not measured.
+  caches, shard-handle cache warm (Appendix A). FiloDB uses the layout in this doc, with full fan-out
+  (D23).
+- **Source:** the numbers are modelled from both code bases, not measured. They are hypotheses for P6,
+  not conclusions.
+- **Chunk counts assume page-aligned slices.** A leaf must read a chunk page from its start (O-19). For
+  slices smaller than a chunk page, several leaves fetch the same pages, which adds requests and bytes
+  not shown here.
 
 **What drives request count: independent readers per day file.**
 
@@ -1201,7 +1256,7 @@ one day file, metric = http_requests (rows contiguous in both systems)
 
 Cortex, time split only         1 reader  ─────────────────────────────── reads whole run, label phase once
 Cortex, vertical × N            N readers, each: full label phase + nearly all chunk pages (series scattered)
-FiloDB, N leaves                N readers, each: its contiguous 1/N slice (labels and chunks)
+FiloDB, N leaves                N readers, each: its 1/N slice of label and chunk rows
 ```
 
 **Per-reader cost for one day file**
@@ -1210,61 +1265,27 @@ FiloDB, N leaves                N readers, each: its contiguous 1/N slice (label
 |---|---|---|
 | Label filter | ~2–12 requests (typ. ~4); 1 per constraint per row group, ≤ 3 sub-requests each | 0 warm (local disk cache), 1–3 cold, on its slice only |
 | Label materialization | ~16–90 (typ. ~30); one read per label column present in matched series | included above (`s_col_indexes` limits the columns read) |
-| Chunks | ~3–36 (typ. ~8); 3–4 data columns × 1–3 coalesced ranges | 3: one per window column, contiguous slice |
+| Chunks | ~3–36 (typ. ~8); 3–4 data columns × 1–3 coalesced ranges | 3: one per window column (subject to O-19) |
 | **Total** | **~42 typical** | **3 warm / 4–6 cold** |
 
-Cortex's chunk count barely changes under vertical sharding: a shard touches nearly every page of the run,
-and adjacent pages coalesce. The *bytes*, however, are about N× the unsharded read.
+**Whole-query totals (requests)**
 
-**Requests per day file, and bytes, at the same parallelism (cold caches)**
+| Query | Cortex, time split only (1 reader per day) | Cortex, vertical × 32 (cold / shared labels) | FiloDB, 32 leaves (warm / cold labels) |
+|---|---|---|---|
+| 7 days | ~300 | ~9.4k / ~2k | ~670 / ~1.3k |
+| 30 days | ~1.3k | ~40k / ~8.7k | ~2.9k / ~5.8k |
+| Peak 10 QPS × 30-day, distinct dashboards (GET/s) | ~13k | ~400k / ~87k | ~29k / ~58k |
+| Peak, same dashboard, many users | ~1.3k first load, then ≈ 0 (memcached) | first load as above, then ≈ 0 | ~3k (single-flight) |
 
-| Readers per day file | Cortex requests | FiloDB requests | Cortex chunk bytes | FiloDB chunk bytes |
-|---|---|---|---|---|
-| 1 (Cortex time split only; FiloDB with fan-out 1) | ~42 | ~4–6 | 1× | 1× |
-| 8 | ~340 (~100 if memcached shares label pages across shards) | ~24–48 | ~8× | 1× |
-| 32 | ~1.35k (~290 with shared label pages) | ~100–190 (~96 warm) | ~32× | 1× |
-
-**At equal parallelism FiloDB issues about 7–14× fewer requests and reads about N× fewer chunk bytes.**
-The "shared label pages" figures are a lower bound for Cortex. Vertical shards run concurrently on
-different queriers, and the caching bucket doesn't collapse concurrent misses, so most shards miss
-together on a cold cache.
-
-**Whole-query totals**
-
-| Query | Cortex, time split only (1 reader per day) | Cortex, vertical × 32 (cold / shared labels) | **FiloDB, 32 leaves (D23 default; warm / cold labels)** | FiloDB, 8 leaves | FiloDB, small tenant s = 2 (4 leaves) |
-|---|---|---|---|---|---|
-| 7 days | ~300 | ~9.4k / ~2k | **~670 / ~1.3k** | ~170 / ~340 | ~85–95 |
-| 30 days | ~1.3k | ~40k / ~8.7k | **~2.9k / ~5.8k** | ~720 / ~1.4k | ~360–380 |
-| Peak 10 QPS × 30-day, distinct dashboards (GET/s) | ~13k | ~400k / ~87k | **~29k / ~58k** | ~7k / ~14k | ~3.6k |
-| Peak, same dashboard, many users | ~1.3k first load, then ≈ 0 (memcached) | first load as above, then ≈ 0 | ~3k (single-flight) | ~0.7k | small |
-
-**Why Cortex time-split-only uses fewer requests than FiloDB's default**
-- **Long ranges.** Cortex time splitting puts exactly one reader on each day file and gets its
-  parallelism *across days*: a 30-day query becomes 30 queriers. FiloDB's default (32 leaves, full
-  fan-out) puts 32 readers on *every* day file and gets its parallelism *across buckets*. The two have
-  similar total parallelism for a 30-day query, but FiloDB pays ~32× the readers per day file. That
-  explains the ~2× gap in requests, despite FiloDB's ~7× cheaper per-reader cost.
-- **Short ranges.** For a 1-day query, Cortex time splitting gives 1 reader and no parallelism. FiloDB
-  gives 32-way parallelism at ~100 requests. Matching that parallelism in Cortex needs vertical sharding,
-  which costs ~1.35k requests and ~32× the chunk bytes.
-
-**Takeaways**
-1. **At the same degree of parallelism FiloDB is more efficient**, in requests (~7–14×) and in bytes (~N×
-   chunk bytes, ~N× label bytes). The contiguous slice from the write-time hash bucket is what removes
-   the repeated label phase and the scattered chunk reads.
-2. **Cortex issues fewer requests only when it parallelizes across time** with one reader per day.
-   That's the right shape for long ranges and gives little parallelism for short ones.
-3. **Cortex wins on repeated loads** through shared memcached caches. FiloDB's single-flight cache covers
-   bursts of the same dashboard; a persistent chunk cache remains an option (O-8).
-4. **Knob to match Cortex on long ranges: range-aware fan-out** (optional, evaluate in P6). Choose leaves
-   per query from its range, e.g. `leaves = clamp(nextPow2(N / days), minLeaves, N)`:
-   - a 1-day query gets 32 leaves;
-   - a 7-day query gets 8 leaves (~170 requests warm);
-   - a 30-day query gets `minLeaves` (e.g. 4, ~360 requests).
-
-   Parallelism then comes from per-day IO inside each leaf (`day-parallelism`), like Cortex's time split,
-   at a fraction of Cortex's requests. It is config-only and composes with the per-tenant overrides
-   (D23 stays the default until measured; O-16).
+**Reading the comparison**
+- **Long ranges.** Cortex's time split puts one reader on each day file and gets its parallelism across
+  days. FiloDB's full fan-out puts 32 readers on every day file and gets its parallelism across buckets.
+  For long ranges FiloDB issues about 2× Cortex's time-split requests.
+- **Short ranges.** For a 1-day query, Cortex's time split gives one reader. FiloDB gives 32-way
+  parallelism at about 100 requests.
+- **Repeated loads.** Cortex's shared memcached caches absorb repeated dashboard loads. FiloDB's
+  single-flight cache only covers concurrent bursts; a persistent chunk cache remains an option (O-8).
+- **Long-range request count** can be reduced with range-aware fan-out (O-16), which isn't in v1.
 
 ---
 
@@ -1287,6 +1308,8 @@ filodb.objectstore-downsample {
   }
   format {
     bucket-bits = 8                     # D18: B, max query shards = 2^B
+    hash-version = 1                    # D24: SeriesHashing version for new days
+    hash-excluded-labels = ["le"]       # excluded from colocHash when no target schema applies
     windows {                           # per resolution; count must divide 24h (D22)
       default { count = 3 }             # 3 × 8h (Cortex's window duration)
       # "5m" { count = 1 }              # example override for a coarse resolution
@@ -1337,8 +1360,7 @@ filodb.objectstore-downsample {
   }
   query-sharding {
     num-shards = 32                     # D18: N, power of two ≤ 2^bucket-bits; independent of raw num-shards
-    ds-spread-default = 5               # D23: log2(N) → fan out to all shards
-    ds-spread-overrides = []            # [{ _ws_ = "...", _ns_ = "...", spread = 2 }]
+                                        # D23: every query fans out to all N shards
   }
   retention { generation-gc-grace = 24h }
 }
@@ -1350,12 +1372,12 @@ filodb.objectstore-downsample {
 
 ```mermaid
 flowchart LR
-  P0[P0 Interfaces + hashing<br/>async lookup, index reader trait,<br/>storeHandle, DownsampledShardBase,<br/>shared PartitionHashing] --> P1[P1 Format lib 'objectstore':<br/>schema, aligned writer, tail parser,<br/>page/cell decoder, RangePlanner,<br/>S3 client]
+  P0[P0 Interfaces + hashing<br/>async lookup, index reader trait,<br/>storeHandle, DownsampledShardBase,<br/>SeriesHashing v1] --> P1[P1 Format lib 'objectstore':<br/>schema, aligned writer, tail parser,<br/>page/cell decoder, RangePlanner,<br/>S3 client]
   P1 --> P2[P2 Spark job:<br/>index scan, hashes, plan, sort,<br/>read+downsample+write, commit,<br/>retention, validator]
   P1 --> P3[P3 Reader:<br/>slice location, filters,<br/>materialization, alignment,<br/>streaming, caches, limits]
   P0 --> P3
   P3 --> P4[P4 Shard + store factory<br/>+ metrics]
-  P0 --> P5[P5 Planner + rollout: DS num-shards,<br/>bucket-range leaves, DS spread,<br/>target-schema routing + split/stitch,<br/>per-partition store type, shadow leaves]
+  P0 --> P5[P5 Planner + rollout: DS num-shards,<br/>bucket-range leaves,<br/>target-schema routing + split/stitch,<br/>per-partition store type, shadow subtree]
   P4 --> P6[P6 Load tests + tuning:<br/>N, windows, fan-out, coalescing]
   P2 --> P6
   P5 --> P6
@@ -1367,8 +1389,9 @@ flowchart LR
 - `PartLookupResult.storeHandle`.
 - `DownsampledShardBase`.
 - A shard factory in `DownsampledTimeSeriesStore`.
-- `PartitionHashing`, extracted from `RecordBuilder` and `InputRecord`, used by the gateway. Its unit
-  tests must show byte-for-byte parity with the current gateway output, including target schema.
+- `SeriesHashing` v1 (§7.1): a new implementation used only by the Spark job and the DS planner. It
+  doesn't touch the gateway or `RecordBuilder`. Checked-in test vectors freeze v1, covering target
+  schema, `le` exclusion, empty values and non-ASCII labels.
 
 **P1 – Format library** (new sbt module `objectstore`)
 - `SeriesOrdering`, the schema builders, footer, manifest and tail-pack codecs.
@@ -1397,14 +1420,13 @@ rebuild, alignment, streaming with intra-leaf parallelism, caches, G0–G7.
 - ghost-cache hit rate.
 
 **P5 – Planner and rollout:**
-- DS `num-shards` and the DS spread provider;
+- DS `num-shards`, with full fan-out to all N shards;
 - `bucketRange` on leaves (proto);
-- executing-shard choice by `skHash`;
 - target-schema single-leaf routing, and split + stitch at change points;
 - `latestDownsampleTimestampFn`;
 - audit of shard-count assumptions;
 - per-partition `downsample-store` config and deployment wiring;
-- shadow-leaf dispatch and comparison for dual-write vetting partitions, plus the staging harness (§16).
+- shadow execution of the downsample subtree, and comparison, for dual-write vetting partitions, plus the staging harness (§16).
 
 **P6 – Load tests** in staging and Phase 1 vetting partitions, including the burst gate: 10 QPS of 30-day dashboards for 5 minutes on freshly
 written days. Tune N, the per-resolution window counts, fan-out overrides and the coalescing parameters.
@@ -1413,14 +1435,14 @@ written days. Tune N, the per-resolution window counts, fan-out overrides and th
 
 | Area | Tests |
 |---|---|
-| Hashing | `PartitionHashing` parity with the gateway (with and without target schema) |
+| Hashing | `SeriesHashing` v1 test vectors. The planner's hash from Equals filters equals the job's hash from the part key (with and without target schema). Label order and key/value permutations don't collide. |
 | Ordering and part keys | Property tests that `SeriesOrdering` is total. Part-key rebuild round trip per schema, including `s_col_indexes` and empty-vs-absent values. |
 | Slicing | For random N ≤ 2^B and fan-out s, the union of leaf slices equals all rows exactly once, per file and per day. Old files with a smaller B take the per-row fallback. |
 | Target schema | Single-leaf routing returns the same result as full fan-out. A change inside the range gives correct stitched results at the change boundary (`rate` across it). |
 | Format | Decoder differential tests against parquet-java. Interop reads of the labels files with DuckDB/pyarrow. Lockstep alignment. Window counts 1, 3 and 6 mixed within a query. Uncompressed and zstd cells. |
 | Equivalence | In tests, staging and Phase 1 vetting partitions, Cassandra DS and S3 paths return identical results across schemas and functions, including across midnight |
 | Limits | Each G-check rejects before the IO it claims to precede (IO counters) |
-| Elasticity | Changing N and the DS spread at runtime gives identical results |
+| Elasticity | Changing N at runtime gives identical results |
 | Faults | Latency, 5xx/`SlowDown`, truncation, mid-query generation swap, expired-resolution 404 |
 
 ---
@@ -1447,8 +1469,9 @@ written days. Tune N, the per-resolution window counts, fan-out overrides and th
 | O-12 | Metadata query support design for the next iteration | Next iteration |
 | O-13 | How the raw cluster handles a target-schema change within a query range today; reuse it for §7.5 | Verify |
 | O-14 | Audit the planner and coordinator for assumptions that DS `numShards` == raw `numShards` | P5 |
-| O-15 | Is `fmix32(partitionKeyHash)` bucket distribution uniform on real data? Check with the bucket-size histogram. | P2 validation |
+| O-15 | Is the `SeriesHashing` bucket distribution uniform on real data, and how much skew do coarse target schemas cause (§7.5)? Check with the bucket-size histogram. | P2 validation |
 | O-16 | Range-aware fan-out (fewer leaves for long ranges, §18.5): adopt after measuring latency vs request count in P6? | Evaluate in P6 |
+| O-19 | **Chunk page granularity vs leaf slices.** `c_<w>` is OPTIONAL PLAIN, so a leaf must read a page from its start (definition levels, length prefixes). With 1 MiB pages, leaves whose slices are smaller than a page fetch the same pages. Options: cut pages at bucket-range boundaries, make `c_<w>` REQUIRED, store per-row cell offsets. | Open; revisit |
 
 ### Deferred
 1. **Cross-DC repair** (D14). Either dedupe both DCs' raw data then downsample once, or merge regions'
@@ -1519,11 +1542,12 @@ Paths relative to `cortex/vendor/github.com/prometheus-community/parquet-common/
 - `PagedReadablePartition.scala:30-87`.
 - `ChunkSetInfo.scala:137-156`; `store/package.scala:112-116`.
 
-**Sharding and hashing**
+**Sharding and hashing** (raw ingestion; background for §4 only, not used by the DS store)
 - `coordinator/.../ShardMapper.scala:93-131`: `queryShards`, `ingestionShard`.
 - `core/.../binaryrecord2/RecordBuilder.scala:259-296` (`sortAndComputeHashes`,
   `combineHashExcluding`), `:308-357` (`shardKeyHash`, `partitionKeyHash` with target schema).
-- `gateway/.../conversion/InputRecord.scala:667-668`.
+- `gateway/.../conversion/InputRecord.scala:667-668, 817`; `gateway/.../conversion/InfluxRecord.scala:74`.
+- `core/.../filodb.memory/BinaryRegion.scala:21` (`hasher64`, XXH64 used by `SeriesHashing`).
 - `coordinator/.../queryplanner/SingleClusterPlanner.scala:416` (target-schema single shard).
 - `core/.../SpreadProvider.scala:9`.
 
