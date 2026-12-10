@@ -90,6 +90,8 @@ flowchart LR
   for **new Mosaic partitions (cells)**, so they need no Cassandra downsample keyspace or cluster.
 - Query latency competitive with today for dashboards, and better for long ranges.
 - Bounded memory and IO per query, with fail-fast before the bulk of the IO.
+- **Repeated and overlapping queries served from local disk.** A read-through segment cache of the
+  Parquet files (§17) avoids S3 requests for data that recent queries already fetched.
 - No changes to the engine below `scanPartitions`.
 - **Elastic query parallelism.** The query shard count is configuration, not data layout.
 - **A clean series hash.** The DS store defines its own versioned, language-independent hash instead of
@@ -100,7 +102,6 @@ flowchart LR
   backfill, decommission). That is a separate effort, scoped in a later iteration (§16).
 - Store gateway.
 - Raw data in S3.
-- Persistent chunk cache.
 - SIMD/native decode.
 - Off-heap buffers.
 - F3.
@@ -148,6 +149,7 @@ flowchart LR
 | D23 | **Full fan-out**: every query goes to all N query shards, as raw queries go to all ingestion shards today. Per-namespace fan-out isn't deployed today and isn't in v1. | Decided |
 | D24 | **`SeriesHashing` v1**: a new DS-owned colocation hash, XXH64 over sorted, length-prefixed label key/value bytes, target-schema-aware, versioned per file. Shared only by the Spark job and the DS planner; no parity with the gateway. | Decided |
 | D25 | **Per-row cell offsets**: the labels file stores, per resolution and window, each row's byte offset and length in the chunks file (`s_off_*`, `s_len_*`). Leaves fetch exactly the cells of their matched rows, independent of chunk page boundaries and of N. Chunk cells stay OPTIONAL; pages stay 1 MiB. | Decided |
+| D26 | **Read-through segment cache on local disk** for labels and chunks files: fixed aligned segments of immutable files (1 MiB labels, 128 KiB chunks), parallel S3 fetch of misses, segmented-LRU eviction, write-behind admission. Replaces the label-block and chunk single-flight caches (§17). | Proposed |
 
 ---
 
@@ -246,12 +248,13 @@ shard's slice contiguous (§7, X16).
 | X9 | 3 footer keys | Rich FiloDB footer KV | Fail-fast, pruning, routing metadata |
 | X10 | Bucket index; HEAD + tail GET per open | Per-day manifest + tail pack with exact offsets | Bootstrap in ~2 GETs per day |
 | X11 | 10 KiB coalescing gap | 1 MiB gap, 16 MiB cap | S3 latency dominates |
-| X12 | Filter IO not charged to limits | All S3 bytes charged | Bounds runaway queries |
+| X12 | Filter IO not charged to limits | All bytes read charged (cache or S3) | Bounds runaway queries |
 | X13 | Whole shard result in memory | Streaming per series, bounded budget | Memory |
 | X14 | Stateless queriers | Shard ownership for cache affinity, but **any pod can serve any range** | Locality plus elasticity |
 | X15 | Schema computed from the TSDB index | Computed from **part keys** (stats pass) before any chunk is read | Same principle |
 | X16 | Vertical sharding (experimental, off by default): a per-query hash of grouping labels, applied after label materialization, so every shard repeats the label phase and reads scattered chunk pages | **Fixed write-time hash bucket in the sort key**: each shard reads only its contiguous slice of label *and* chunk pages. Partial aggregates merge across leaves, so no query-dependent hash is needed. | ~1/N label IO per shard, with no repeated label phase. Chunk bytes: exactly the matched rows' cells, via per-row offsets (D25). |
 | X17 | Chunk reads at page granularity | **Per-row cell offsets** in the labels file (D25) | Exact byte ranges for any slice or filter, independent of page boundaries and N |
+| X18 | Shared memcached caches of 16 KiB file subranges, one network hop per lookup | **Local-disk segment cache per pod** (D26), partitioned by shard affinity | Disk-priced capacity (hundreds of GiB per pod), no network hop on hits, no cache cluster to run |
 
 ---
 
@@ -808,7 +811,7 @@ classDiagram
   class ObjectStorePartKeyIndex {
     -DayManifestCache manifests
     -TailCache tails
-    -LabelBlockCache labelBlocks
+    -SegmentCache segments
     -ObjectStoreClient client
   }
   DownsamplePartKeyIndexReader <|.. LuceneDownsampleIndexAdapter
@@ -861,7 +864,7 @@ sequenceDiagram
   Ix->>C: tails (footer, page index, bloom)
   Ix->>Ix: G0–G1 checks
   Ix->>C: metric run rows, then s_bucket pages → slice [rowFrom,rowTo) per run
-  C-->>S3: miss → coalesced GET (1 MiB blocks)
+  C-->>S3: segment miss → coalesced parallel GETs (§17.3)
   Ix->>Ix: evaluate remaining filters within slices → RowRanges, check G2
   Ix->>Ix: s_n_* for matched rows → G3
   Ix->>Ix: materialize labels (s_col_indexes) → rebuild part keys → align across days, check G5
@@ -869,8 +872,9 @@ sequenceDiagram
   Sh->>CS: exact chunk bytes from s_len of matched rows → G4
   Sh-->>L: PartLookupResult(storeHandle)
   L->>Sh: scanPartitions
-  Sh->>CS: per-day iterators over slice rows, coalesced GETs
-  CS->>S3: GET ranges (bounded in-flight)
+  Sh->>CS: per-day iterators over slice rows
+  CS->>C: cell ranges → segment cache (hits from local disk)
+  C->>S3: misses: coalesced parallel GETs (bounded in-flight)
   CS-->>QE: PagedReadablePartition per series (all days)
 ```
 
@@ -890,7 +894,7 @@ sequenceDiagram
 4. **Page prefilter within the slice** (column and offset index): Equals/In by range, prefix regex by
    range, other regex with no pruning, Not as a pass-through.
 5. **Page filter:**
-   - Fetch label pages from the block cache, falling back to S3.
+   - Fetch label pages through the segment cache (§17), which falls back to S3.
    - Decode each dictionary once and evaluate constraints on its entries (regex memoized per entry),
      scanning the RLE index stream to get `RowRanges`, then intersect.
 6. **Time filter:** `s_min_ts ≤ end && s_max_ts ≥ start`.
@@ -945,15 +949,19 @@ sequenceDiagram
   - optional hedged GETs.
 - **`RangePlanner`:** merges sorted page ranges while `gap ≤ 1 MiB` and the merged range stays
   ≤ 16 MiB.
-- **Single-flight chunk-range cache.** In-memory, keyed by `(path, offset, length)`, 60 s TTL, 256 MiB.
-  Identical GETs from concurrent loads of the same dashboard collapse into one.
+- **Segment cache (D26, §17).** Every label and chunk read goes through a read-through cache of aligned
+  file segments on local disk. Misses are planned by `RangePlanner` and fetched in parallel. Concurrent
+  requests for a segment already in flight wait on that fetch, so identical GETs from concurrent loads
+  of the same dashboard collapse into one.
 
 ### 12.3 Chunk fetch and decode (per day file, per slice)
 
 1. **Windows** overlapping `[chunkMethod.start, chunkMethod.end] ∩ day`, from the footer.
 2. **Ranges (D25):** for each touched `c_<w>`, take `[s_off, s_off + 4 + s_len)` of every matched row
-   with `s_len > 0`, then coalesce with `RangePlanner` (≤ 1 MiB gap, ≤ 16 MiB range). No page headers
-   or definition levels are read. Bytes were already checked (G4).
+   with `s_len > 0`, and request them from the segment cache (§17.3). Cached segments are read from
+   local disk; misses are coalesced with `RangePlanner` (≤ 1 MiB gap, ≤ 16 MiB range, expanded to
+   segment boundaries) and fetched in parallel. No page headers or definition levels are read. Bytes
+   were already checked (G4).
    - **zstd fallback:** files with `filodb.cell.offsets = false` use the offset index of each touched
      column instead. They fetch whole pages covering the matched rows, then parse the v2 page header and
      definition levels and decompress into a pooled buffer.
@@ -963,7 +971,7 @@ sequenceDiagram
    - Slice cells zero-copy and parse chunk records (`info`, then each vector by length word).
    - Build `RawChunkSet(info, vectors)` for the requested `colIds`, with empty buffers for the other
      columns.
-4. Range buffers are released once consumed.
+4. Range buffers are released, and their cache slots unpinned, once consumed.
 
 Decoding uses `parquet-column`, `parquet-format-structures` and `parquet-encoding`, with **no Hadoop on
 the server classpath** (R2).
@@ -1080,7 +1088,8 @@ classDiagram
 
 - **Limits are per leaf**, as today: `enforcedLimits` and `warnLimits` from `plannerParams`, raising
   `QueryLimitException(reason)`.
-- **All S3 bytes count**, label pages included.
+- **All bytes read count**, label pages included, whether they come from the segment cache or from S3.
+  Limit outcomes therefore don't depend on cache state (§17.7).
 - **Per-pod protection:** in-flight bytes and requests limits, the GET rate limiter, and the existing
   query concurrency limits.
 
@@ -1155,7 +1164,7 @@ flowchart LR
 | Burst | The P6 burst gate passes: p99 within SLO, `SlowDown` rate below threshold |
 | Cost | Measured S3 request rate and cost per partition are within the model in §18, or the model is updated |
 | Job | The daily job finishes within its window (`D+1 + 24h` alert never fires), and executor memory and disk stay within sizing |
-| Operations | Bootstrap time, cache footprint and refresh behavior on pods match §11.2 and §18.3 |
+| Operations | Bootstrap time, cache footprint and refresh behavior on pods match §11.2 and §18.3. Segment-cache hit rate per query class is measured and the pool sizes are confirmed (O-8). |
 
 **After Phase 1.** The vetting partitions go back to Cassandra DS only: stop the object-store job and
 cluster. Optionally keep dual-writing them to build S3 history for the later cutover effort (O-1).
@@ -1194,17 +1203,139 @@ validation tooling is reusable.
 
 ## 17. Caching
 
+### 17.1 Cache tiers
+
 | Cache | Content | Medium | Bound | Key |
 |---|---|---|---|---|
 | Manifests | `CURRENT` + day manifests (all days) | Disk + compact heap | small | `(dataset, day, generation)` |
 | Tail packs | Metadata tails of every file (all days) | **Local disk** (PVC) | ≈ 3–6 GB per pod (§18.3) | `(day, generation)` |
 | Parsed footers | Footer, page index and bloom objects | Heap LRU, bytes-bounded | 512 MiB | file path |
-| Label pages | Labels file bytes in 1 MiB aligned blocks | Local SSD LRU | 50 GiB per pod | `(path, block)` |
-| Chunk single-flight | Recently fetched chunk ranges | Heap | 256 MiB, 60 s TTL | `(path, offset, length)` |
-| Chunks (persistent) | — | — | — | Not in v1. A ghost cache measures the would-be hit rate (O-8). |
+| **Segment cache, labels pool** | Labels file bytes in 1 MiB aligned segments | **Local disk** (NVMe preferred), SLRU | 50 GiB per pod | `(path, segment)` |
+| **Segment cache, chunks pool** | Chunks file bytes in 128 KiB aligned segments | **Local disk** (NVMe preferred), SLRU | 200 GiB per pod | `(path, segment)` |
+| In-flight table | Segments currently being fetched | Heap | in-flight limits (§12.2) | `(path, segment)` |
 
-The label-page cache is naturally partitioned. Each pod reads mostly its own bucket slices, plus the
-small `s_bucket` and metric pages it needs to locate them.
+Manifests, tail packs and footers are cached **in full** on every pod, because every file holds every
+bucket (§11.2). Label and chunk bytes go through one **read-through segment cache** (D26), described
+below. It replaces the earlier draft's label-block cache and 60 s chunk single-flight cache, and makes repeated
+and overlapping queries (the same dashboard reloaded, a 7-day dashboard reopened the next day) read
+from local disk instead of S3.
+
+### 17.2 Why segments of immutable files
+
+- **Files are immutable** and their names include the generation (§8.1). A segment's bytes never
+  change, so the cache needs **no invalidation, no TTL and no consistency protocol**. A new generation
+  has new paths; old segments simply age out of the LRU.
+- **Fixed, aligned segments** (`segment = offset / segmentSize`) make the key independent of the
+  query. Two queries with different filters, time ranges or N hit the same segments when they touch
+  the same bytes. Keying by the exact requested range, as the earlier single-flight cache did, only hits on
+  an identical request.
+- **One mechanism for both file kinds.** Labels and chunks files differ only in segment size and pool.
+
+### 17.3 Read-through flow
+
+```mermaid
+flowchart LR
+  R[Reader: byte ranges<br/>label pages or cells, D25] --> M[Map ranges to<br/>segment ids]
+  M --> H{in cache?}
+  H -->|hit| D[Pin + read from<br/>local disk / OS page cache]
+  H -->|in flight| W[Wait on the<br/>in-flight future]
+  H -->|miss| P[RangePlanner over<br/>missing segments]
+  P --> G[Parallel S3 range GETs<br/>bounded per query and pod]
+  G --> S[Serve query from<br/>fetched buffers]
+  G -.->|async write-behind| A[Admit to probation<br/>segment of SLRU]
+  D --> Q[Query]
+  W --> Q
+  S --> Q
+```
+
+1. **Map** each requested range (a label page range, or the coalesced cell ranges of §12.3) to the
+   segments it overlaps.
+2. **Hits** are pinned and read from disk. Hot segments are usually already in the OS page cache, so no
+   separate memory tier is needed.
+3. **In-flight segments** (another query, or another day iterator of the same query, is fetching them)
+   are awaited, not re-fetched. This keeps the burst behavior of the old single-flight cache for
+   concurrent loads of the same dashboard.
+4. **Misses** are coalesced by `RangePlanner` (≤ 1 MiB gap, ≤ 16 MiB range, §12.2), with ranges
+   expanded to segment boundaries. Two rules:
+   - A cached segment lying inside a gap smaller than `coalesce-max-gap` is **re-fetched** rather than
+     splitting the GET in two. One request costs more than the extra bytes.
+   - Large miss ranges are split into parallel GETs of `parallel-get-part-size` (8 MiB) for
+     throughput.
+5. **Parallel fetch.** Misses for all days and windows of a leaf are issued concurrently, bounded by
+   `day-parallelism`, `per-query-inflight-bytes` and the pod's in-flight, rate and AIMD limits
+   (§12.2). A failed GET fails only the segments it covered; their waiters retry or fail with it.
+6. **Serve first, write behind.** The query consumes the fetched buffers directly. Segments are written
+   to disk asynchronously. If the disk is slow or full, admission is skipped (fail open): the query
+   never waits on a cache write.
+
+### 17.4 Segment size and over-read
+
+Segment alignment trades bytes for hit rate. Requests are unchanged: alignment widens a range but never
+adds a GET.
+
+| Segment size (chunks pool) | Over-read per coalesced range | Index entries at 200 GiB | Notes |
+|---|---|---|---|
+| 64 KiB | ≤ 128 KiB | ~3.3M | Least over-read; largest index |
+| **128 KiB** (default) | ≤ 256 KiB | ~1.6M | A leaf's slice of one window is ~125–375 KiB at 1m (§18.1), so about 1.5–2× over-read; up to ~3× for the smaller 5m slices |
+| 1 MiB | ≤ 2 MiB | ~0.2M | Over-read dominated by neighbor leaves' slices |
+
+- **Neighbor slices.** An edge segment of a leaf's slice also holds bytes of the adjacent leaf's
+  slice, which another pod owns. Both pods fetch and cache it. With 128 KiB segments this duplication
+  is small and bounded at 2 segments per range.
+- **Labels pool keeps 1 MiB segments.** A leaf reads label pages for many columns of its slice in each
+  label phase, and those pages are small (16 KiB target). Larger segments give better locality across
+  columns and days.
+- **Zero-copy.** A cell that lies inside one segment is a `ByteBuffer` slice of the mmapped slot. A cell
+  that straddles a segment boundary is copied into a pooled buffer. With 128 KiB segments and cells of a
+  few KB, this is a few percent of cells.
+- **Tuned in P6**, per pool, from measured slice sizes and hit rates.
+
+### 17.5 Storage on local disk
+
+- **Slab files.** The cache directory holds preallocated slab files (1 GiB each), divided into
+  fixed-size slots per pool (1 MiB for labels, 128 KiB for chunks). A heap index maps
+  `(fileId, segment) → slot`, about 24 bytes per entry (~40 MB for a full chunks pool). Fixed slots
+  avoid fragmentation and file-system metadata churn; there is no file per segment.
+- **Integrity.** Each slot has a small header with its key, length and CRC32C, checked on read. On a
+  mismatch the slot is dropped and the segment re-fetched (`ds_segment_cache_corrupt`). The existing
+  cell length-prefix check (§12.3) still applies on top.
+- **Pinning.** A query pins the slots it reads until its buffers are released (§12.3). Eviction skips
+  pinned slots.
+- **Eviction: segmented LRU.** New segments enter a probation segment and move to the protected segment
+  on a second hit. A one-off 180-day scan then evicts only other probation segments, not the dashboard
+  working set. Optionally, queries whose fetched bytes exceed `admit-max-query-bytes` bypass admission
+  entirely.
+- **Restart.** The index is checkpointed every few minutes. On restart it is reloaded, and slots written
+  after the checkpoint are recovered from their headers. If the cache directory is on a PVC or on an
+  instance-store disk that survives the restart, the pod comes back warm.
+- **Retention and GC.** The index is grouped by `(day, generation)`. When a day expires (§8.2) or an old
+  generation is garbage-collected, all its slots are freed in bulk instead of waiting for the LRU.
+- **Medium.** Local NVMe (instance store) is preferred. The cache is disposable, and NVMe gives
+  sub-millisecond reads at high IOPS. A network PVC (e.g. gp3 at its 3k IOPS / 125 MB/s baseline)
+  works but caps warm-read throughput, so size its IOPS for the chunks pool. Manifests and tail packs
+  stay on the PVC (§11.2) because they make bootstrap warm.
+
+### 17.6 Affinity and partitioning
+
+- **The cache is naturally partitioned.** Leaf *i* always executes on query shard *i*'s owner (D17),
+  and shard *i* always reads the same bucket range. Each pod therefore caches mostly its own slices,
+  plus the small `s_bucket` and metric pages it needs to locate them.
+- **Capacity adds up across the cell.** Pods don't duplicate each other's slices (except edge segments),
+  so 32 pods × 250 GiB give about 8 TiB of cell-wide cache.
+- **Failover.** When a shard moves, its new owner starts cold for that shard. The old owner's segments
+  age out of its LRU. The first loads after a failover cost cold-cache GETs (§18.4), which is within
+  the burst budget.
+- **Changing N** changes every slice boundary. Segments stay valid (they are keyed by file bytes, not by
+  shard), but each pod now reads partly different bytes, so hit rates dip until the cache rewarms.
+
+### 17.7 Limits and observability
+
+- **Query limits count logical bytes**, whether they come from the cache or S3 (§14). A query's limit
+  outcome therefore doesn't depend on cache state. S3 bytes and requests are tracked separately for
+  cost and for the pod's in-flight limits.
+- **Metrics:** hits, misses, in-flight waits and bytes per pool; hit ratio by query class (range length,
+  days back); over-read bytes; evictions (probation vs protected); admission skips; disk read latency;
+  corruptions.
 
 ---
 
@@ -1221,6 +1352,10 @@ small `s_bucket` and metric pages it needs to locate them.
 | Resolutions | 2 (1m, 5m), both with 3 windows (8h) |
 | Retention | 183 days |
 | Load | **< 1 QPS sustained, 5–10 QPS peaks** (dashboards on historical data) |
+| Chunk bytes per series per day (combined cells, `ds-gauge`) | ~6–18 KB at 1m (3 cells of 2–6 KB); ~1.2–3.6 KB at 5m |
+| Chunk bytes per cell per day | ~180–540 GB at 1m; ~36–110 GB at 5m |
+| Leaf slice of one window (2k-series metric, N = 32, ~62 rows) | ~125–375 KiB at 1m; ~25–75 KiB at 5m |
+| Segment cache per pod | 50 GiB labels + 200 GiB chunks (§17.1); ~8 TiB cell-wide |
 
 ### 18.2 Objects
 
@@ -1236,35 +1371,66 @@ small `s_bucket` and metric pages it needs to locate them.
 | Chunks tails (combined cells, 3 window columns, 1 MiB pages, 2 resolutions) | ~3–8 MB | ~0.5–1.5 GB |
 | **Total local disk** | | **≈ 3–6 GB per pod** (unchanged in practice) |
 | Bootstrap GETs per pod | 2 per day | **~366** |
+| Segment cache (separate, disposable; NVMe preferred) | — | 250 GiB per pod, filled on demand (§17) |
 
-### 18.4 S3 GETs per query (warm label cache, combined cells, 3 windows)
+The segment cache is not part of bootstrap. A pod is ready once its metadata is present; the segment
+cache fills from query traffic.
+
+### 18.4 S3 GETs per query
+
+**Cold baseline** (chunk segments not cached, label slices cached, combined cells, 3 windows). This is
+the cost of a first load, of a load after a shard failover, and of the misses at any hit rate.
 
 **Per leaf, per day file:** one GET per **window touched**, since each window is its own Parquet column
 chunk and a leaf's slice of it is one contiguous byte range, located exactly by the per-row offsets (D25).
 Fully covered days touch 3 windows; the edge days of a range touch 1–3. Cold label slices add about 1–3
 GETs.
 
-| Query (single ws/ns) | Full fan-out (32 leaves, D23) |
+| Query (single ws/ns) | Full fan-out (32 leaves, D23), cold |
 |---|---|
 | 8 hours | ~32–64 |
 | 1 day | ~100–130 |
 | 7 days | **~670–750** |
 | 30 days | **~2.9k–3k** |
 
-| Load | GET/s (cell-wide) | Per day prefix | Per pod (32 pods) | Cost per month per cell |
-|---|---|---|---|---|
-| Sustained 1 QPS, 7-day | ~670–750 | — | ~25 | **~$0.7k–$0.8k** |
-| Sustained 1 QPS, 30-day | ~2.9k–3k | — | ~95 | **~$3k** |
-| Realistic sustained (< 1 QPS, mixed) | ~0.4k–1.5k | — | ≤ 50 | **~$0.4k–$1.5k** |
-| Peak 10 QPS, 30-day (distinct dashboards) | ~29k–30k | ~1k | ~0.9k | (minutes) |
-| Peak 10 QPS, 30-day (same dashboard, many users) | ~3k (single-flight) | small | small | |
+**With the segment cache (§17).** Files are immutable and segments are keyed by file bytes, so any
+query that touches bytes a previous query fetched on the same pod is served from local disk.
 
-**Peak load stays within S3 per-prefix limits** (≥ 5.5k GET/s; ~1k used) **and pod capacity** (~5k
-GET/s; ~0.9k used).
+| Scenario | 7-day query | 30-day query |
+|---|---|---|
+| Cold (first load, or after failover) | ~670–750 | ~2.9k–3k |
+| Repeat while still cached (reload, other users, refresh during the day) | **~0** | **~0** |
+| Same dashboard the next day: one newly committed day, labels and chunks cold | ~130–230 | ~130–230 |
+| Distinct dashboards with segment hit rate *h* | (1 − *h*) × cold | (1 − *h*) × cold |
+
+- **Newly committed days are cold for everyone.** The day committed at about D+1 04:00–06:00 UTC
+  (§10.6) causes a burst of ~130–230 GETs per distinct dashboard, then joins the cached working set.
+- **Latency.** A warm leaf reads segments from local NVMe (≈ 0.1–1 ms, often from the OS page cache)
+  instead of S3 (≈ 30–60 ms to first byte). Warm queries become CPU-bound; this also addresses tiny-query
+  latency (O-11) for repeated queries.
+- **Capacity.** About 8 TiB of cell-wide cache (§18.1) holds roughly 15–45 days of the whole cell's 1m
+  data, or most of the 5m data at 183 days. Dashboards concentrate on far fewer namespaces than that, so
+  a high hit rate on repeated dashboards is plausible. *h* is a hypothesis until measured in Phase 1
+  (O-8).
+
+**Load and cost.** S3 GETs cost about $0.40 per million; 1k GET/s sustained for a month is about $1k.
+
+| Load | GET/s cold (cell-wide) | GET/s at *h* = 70% | Per pod at *h* = 70% (32 pods) | Cost per month per cell, cold → *h* = 70% |
+|---|---|---|---|---|
+| Sustained 1 QPS, 7-day | ~670–750 | ~200–225 | ~7 | ~$0.7k–$0.8k → **~$0.2k** |
+| Sustained 1 QPS, 30-day | ~2.9k–3k | ~0.9k | ~28 | ~$3k → **~$0.9k** |
+| Realistic sustained (< 1 QPS, mixed) | ~0.4k–1.5k | ~0.12k–0.45k | ≤ 15 | ~$0.4k–$1.5k → **~$0.1k–$0.5k** |
+| Peak 10 QPS, 30-day (distinct dashboards) | ~29k–30k | ~9k | ~0.3k | (minutes) |
+| Peak 10 QPS, 30-day (same dashboard, many users) | ~3k first load (in-flight dedup), then ≈ 0 | ≈ 0 | ≈ 0 | |
+
+**Peak load stays within S3 per-prefix limits** (≥ 5.5k GET/s; ~1k used cold) **and pod capacity**
+(~5k GET/s; ~0.9k used cold). The cold column is the sizing case: after a failover, or right after a
+day is committed, the cache doesn't help.
 
 **Effect of the 3-window default.**
-- Long-range queries cost about 3× the GETs of one window per day. The extra request cost is about
+- Long-range queries cost about 3× the GETs of one window per day. Cold, the extra request cost is about
   $2k/month per cell at a sustained 1 QPS of 30-day queries, and much less at today's under-1-QPS load.
+  The segment cache scales this by (1 − *h*).
 - Short-range queries read about 3× fewer bytes per day.
 - If long-range GET cost dominates in production, set `windows."5m".count = 1` for the coarse resolution
   only. Long-range queries use it anyway, so this is a config change for new days.
@@ -1278,8 +1444,12 @@ GET/s; ~0.9k used).
   (D23).
 - **Source:** the numbers are modelled from both code bases, not measured. They are hypotheses for P6,
   not conclusions.
-- **Chunk reads are exact.** With per-row offsets (D25), a FiloDB leaf fetches only its matched cells,
-  so total chunk bytes across all leaves equal the matched data. That holds for any slice size.
+- **Chunk reads are exact, up to segment alignment.** With per-row offsets (D25), a FiloDB leaf
+  requests only its matched cells, so requested chunk bytes across all leaves equal the matched data,
+  for any slice size. On a cache miss the fetch is widened to segment boundaries (≤ 2 segments per
+  coalesced range, §17.4); this adds bytes, not requests.
+- **Caches.** Both systems are modelled with label metadata warm. Repeated-load rows assume each
+  system's cache still holds the data: memcached for Cortex, the local segment cache for FiloDB (§17).
 
 **What drives request count: independent readers per day file.**
 
@@ -1297,8 +1467,8 @@ FiloDB, N leaves                N readers, each: its 1/N slice of label and chun
 |---|---|---|
 | Label filter | ~2–12 requests (typ. ~4); 1 per constraint per row group, ≤ 3 sub-requests each | 0 warm (local disk cache), 1–3 cold, on its slice only |
 | Label materialization | ~16–90 (typ. ~30); one read per label column present in matched series | included above (`s_col_indexes` limits the columns read) |
-| Chunks | ~3–36 (typ. ~8); 3–4 data columns × 1–3 coalesced ranges | 3: one per window column, exact byte range (D25) |
-| **Total** | **~42 typical** | **3 warm / 4–6 cold** |
+| Chunks | ~3–36 (typ. ~8); 3–4 data columns × 1–3 coalesced ranges | 3: one per window column, exact byte range (D25); 0 if its segments are cached |
+| **Total** | **~42 typical** (≈ 0 on memcached hits) | **3 warm labels / 4–6 cold; 0 with warm segments** |
 
 **Whole-query totals (requests)**
 
@@ -1307,7 +1477,8 @@ FiloDB, N leaves                N readers, each: its 1/N slice of label and chun
 | 7 days | ~300 | ~9.4k / ~2k | ~670 / ~1.3k |
 | 30 days | ~1.3k | ~40k / ~8.7k | ~2.9k / ~5.8k |
 | Peak 10 QPS × 30-day, distinct dashboards (GET/s) | ~13k | ~400k / ~87k | ~29k / ~58k |
-| Peak, same dashboard, many users | ~1.3k first load, then ≈ 0 (memcached) | first load as above, then ≈ 0 | ~3k (single-flight) |
+| Peak, same dashboard, many users | ~1.3k first load, then ≈ 0 (memcached) | first load as above, then ≈ 0 | ~3k first load (in-flight dedup), then ≈ 0 (segment cache) |
+| Same 30-day dashboard the next day (one new day) | ~45 | ~1.3k / ~290 | ~130–230 |
 
 **Reading the comparison**
 - **Long ranges.** Cortex's time split puts one reader on each day file and gets its parallelism across
@@ -1315,12 +1486,26 @@ FiloDB, N leaves                N readers, each: its 1/N slice of label and chun
   For long ranges FiloDB issues about 2× Cortex's time-split requests.
 - **Short ranges.** For a 1-day query, Cortex's time split gives one reader. FiloDB gives 32-way
   parallelism at about 100 requests.
-- **Repeated loads.** Cortex's shared memcached caches absorb repeated dashboard loads. FiloDB's
-  single-flight cache only covers concurrent bursts; a persistent chunk cache remains an option (O-8).
+- **Repeated loads.** Both systems serve repeated and sliding-window dashboard loads from cache, so
+  only newly committed days cost requests. Cortex's time split pays ~42 requests for the new day; FiloDB
+  pays ~130–230, because 32 leaves each fetch their slice of it. After that, both are ≈ 0.
 - **Bytes.** FiloDB leaves read exactly the matched cells (D25). Cortex vertical shards each read nearly
   every chunk page of the run, so chunk bytes grow with the shard count; time-split-only Cortex reads
   each run once.
-- **Long-range request count** can be reduced with range-aware fan-out (O-16), which isn't in v1.
+- **Long-range request count** can be reduced with range-aware fan-out (O-16), which isn't in v1. With
+  a warm segment cache, the gap to Cortex's time split matters only for the cold fraction (1 − *h*).
+
+**Cache comparison**
+
+| Aspect | Cortex | FiloDB |
+|---|---|---|
+| Where | memcached cluster shared by all queriers | Local disk on each DS pod, in process |
+| Unit | 16 KiB subranges of Parquet objects (~65k keys per GiB) | Aligned segments: 1 MiB labels, 128 KiB chunks (~8k keys per GiB of chunks) |
+| Cost of a hit | Network round trip to memcached | Local read, ≈ 0.1–1 ms, often from the OS page cache |
+| Capacity | RAM-priced | Disk-priced: 250 GiB per pod, ~8 TiB per cell (§18.1) |
+| Sharing | Any querier hits any entry | Partitioned by shard affinity (D17). Capacity adds up across pods with little duplication. |
+| Restart and failover | Survives querier restarts; lost when memcached nodes restart | Pod restart is warm if the disk survives (§17.5). A moved shard starts cold on its new owner. |
+| Operations | A separate cache cluster to size and run | No extra service; one more local volume per pod |
 
 ---
 
@@ -1385,12 +1570,20 @@ filodb.objectstore-downsample {
     coalesce-max-range = 16 MiB
     per-query-inflight-bytes = 256 MiB
     max-files-per-query = 20000
-    cache-dir = "/var/filodb/os-cache"  # PVC recommended
+    cache-dir = "/var/filodb/os-cache"  # manifests + tail packs; PVC recommended
     footer-heap-max-bytes = 512 MiB
-    label-block-cache-max-bytes = 50 GiB
-    label-block-size = 1 MiB
-    chunk-singleflight-max-bytes = 256 MiB
-    chunk-singleflight-ttl = 60s
+    segment-cache {                     # D26, §17: read-through cache of labels/chunks file segments
+      enabled = true
+      dir = "/var/filodb/segment-cache" # local NVMe preferred; disposable
+      slab-size = 1 GiB
+      labels { max-bytes = 50 GiB,  segment-size = 1 MiB }
+      chunks { max-bytes = 200 GiB, segment-size = 128 KiB }
+      protected-fraction = 0.8          # SLRU: share of each pool for segments hit at least twice
+      admit-max-query-bytes = 0         # 0 = admit all; else queries fetching more bypass admission
+      parallel-get-part-size = 8 MiB    # large miss ranges split into parallel GETs
+      write-behind-queue-bytes = 512 MiB  # admission skipped when full (fail open)
+      index-checkpoint-interval = 5m
+    }
     metadata-queries-enabled = false    # D13
   }
   query-sharding {
@@ -1433,6 +1626,8 @@ flowchart LR
 - `AlignedParquetFileSetWriter`, `ParquetTail`, `PageDecoder` (zero-copy; zstd path), the combined-cell codec,
   cell-offset tracking in the writer and offset-based range fetch in the reader (D25), `RangePlanner`,
   `ObjectStoreClient`.
+- `SegmentCache` (D26, §17): slab store, SLRU index with checkpoint and recovery, in-flight table,
+  write-behind admission, pinning. It sits between the reader and `ObjectStoreClient`.
 - JMH benchmarks:
   - uncompressed vs zstd for the combined cells, per schema family (to guide the zstd option);
   - label compression with bucket sorting vs label-only sorting (B = 8);
@@ -1454,7 +1649,8 @@ G0–G7.
 - cache hit ratios;
 - slice sizes per leaf, and the bucket-size histogram (skew);
 - `SlowDown` count;
-- ghost-cache hit rate.
+- segment cache hits, misses, in-flight waits, over-read bytes, evictions and admission skips per pool
+  (§17.7).
 
 **P5 – Planner and rollout:**
 - DS `num-shards`, with full fan-out to all N shards;
@@ -1466,7 +1662,8 @@ G0–G7.
 - shadow execution of the downsample subtree, and comparison, for dual-write vetting partitions, plus the staging harness (§16).
 
 **P6 – Load tests** in staging and Phase 1 vetting partitions, including the burst gate: 10 QPS of 30-day dashboards for 5 minutes on freshly
-written days. Tune N, the per-resolution window counts, fan-out overrides and the coalescing parameters.
+written days, run with a **cold** segment cache (the sizing case). Tune N, the per-resolution window
+counts, fan-out overrides, the coalescing parameters and the segment sizes and pool sizes.
 
 **Testing**
 
@@ -1481,7 +1678,8 @@ written days. Tune N, the per-resolution window counts, fan-out overrides and th
 | Equivalence | In tests, staging and Phase 1 vetting partitions, Cassandra DS and S3 paths return identical results across schemas and functions, including across midnight |
 | Limits | Each G-check rejects before the IO it claims to precede (IO counters) |
 | Elasticity | Changing N at runtime gives identical results |
-| Faults | Latency, 5xx/`SlowDown`, truncation, mid-query generation swap, expired-resolution 404 |
+| Segment cache | Results are identical with the cache cold, warm, partially warm and disabled. Concurrent misses on one segment issue one GET. A gap smaller than `coalesce-max-gap` over cached segments stays one GET. Cells straddling a segment boundary decode correctly. Pinned slots are never evicted. Index recovery after a crash loses no valid slot and never serves a partial one. Limit outcomes don't change with cache state. |
+| Faults | Latency, 5xx/`SlowDown`, truncation, mid-query generation swap, expired-resolution 404, segment-cache disk full, slow disk and corrupted slots (re-fetched) |
 
 ---
 
@@ -1500,10 +1698,10 @@ written days. Tune N, the per-resolution window counts, fan-out overrides and th
 | O-5 | When, if ever, is a finalized `SelectRawPartitionsExec` deserialized on another node? | Verify; re-lookup fallback |
 | O-6 | Pre-agg datasets: same format; raw retention vs daily cadence | Same format; verify |
 | O-7 | Move data-shape stats into the Spark job | Move |
-| O-8 | Persistent chunk cache, decided from ghost-cache data | Next iteration |
+| O-8 | Segment cache sizing and hit rate *h* on real traffic (§17, §18.4): pool sizes, segment sizes, NVMe vs PVC | Measure in Phase 1; tune in P6 |
 | O-9 | Real numbers: namespaces/workspaces, series per namespace, label names, query range distribution (QPS known) | Validates N, the window counts and packing thresholds in P6 |
 | O-10 | Production use of `target-schema` (which datasets, how often it changes) | Affects §7.5 |
-| O-11 | Tiny-query latency (one S3 round trip ≈ 30–60 ms vs ~5 ms Cassandra) | Accept |
+| O-11 | Tiny-query latency (one S3 round trip ≈ 30–60 ms vs ~5 ms Cassandra) | Accept for cold reads; repeated queries hit the segment cache (§17) |
 | O-12 | Metadata query support design for the next iteration | Next iteration |
 | O-13 | How the raw cluster handles a target-schema change within a query range today; reuse it for §7.5 | Verify |
 | O-14 | Audit the planner and coordinator for assumptions that DS `numShards` == raw `numShards` | P5 |
@@ -1516,15 +1714,14 @@ written days. Tune N, the per-resolution window counts, fan-out overrides and th
    files and rewrite. Generations, `CURRENT` and the deterministic `SeriesOrdering` support both.
 2. Store gateway.
 3. Raw data in S3.
-4. Persistent chunk cache.
-5. SIMD/native decode (Rust `parquet` over JNI).
-6. Off-heap buffers.
-7. F3.
-8. Mixed resolution per day.
-9. Weekly compaction of coarse resolutions.
-10. Row-range result cache.
-11. Metadata queries (O-12).
-12. Planner-level time slicing (L2).
+4. SIMD/native decode (Rust `parquet` over JNI).
+5. Off-heap buffers.
+6. F3.
+7. Mixed resolution per day.
+8. Weekly compaction of coarse resolutions.
+9. Row-range result cache.
+10. Metadata queries (O-12).
+11. Planner-level time slicing (L2).
 
 ---
 
