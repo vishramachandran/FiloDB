@@ -8,7 +8,7 @@
 ## Table of Contents
 
 1. [Summary](#1-summary)
-2. [Motivation, Goals, Non-Goals, Guardrails](#2-motivation-goals-non-goals-guardrails)
+2. [Motivation, Requirements, Non-Goals, Guardrails](#2-motivation-requirements-non-goals-guardrails)
 3. [Decision Log](#3-decision-log)
 4. [Background: Today's Downsample Path](#4-background-todays-downsample-path)
 5. [Background: Cortex Parquet Design](#5-background-cortex-parquet-design)
@@ -75,7 +75,7 @@ flowchart LR
 
 ---
 
-## 2. Motivation, Goals, Non-Goals, Guardrails
+## 2. Motivation, Requirements, Non-Goals, Guardrails
 
 **Motivation**
 - **Index cost.** The downsample cluster's Lucene index is expensive to build and to store, and every DS
@@ -85,17 +85,30 @@ flowchart LR
 - **Storage cost.** PVC-backed storage (Cassandra DS and the Lucene index volumes) costs more than object
   storage for cold, long-retained data.
 
-**Goals**
-- Vet the design with **dual-write in a few production partitions**, then store downsampled data in S3
-  for **new Mosaic partitions (cells)**, so they need no Cassandra downsample keyspace or cluster.
-- Query latency competitive with today for dashboards, and better for long ranges.
-- Bounded memory and IO per query, with fail-fast before the bulk of the IO.
-- **Repeated and overlapping queries served from local disk.** A read-through segment cache of the
-  Parquet files (§17) avoids S3 requests for data that recent queries already fetched.
-- No changes to the engine below `scanPartitions`.
-- **Elastic query parallelism.** The query shard count is configuration, not data layout.
-- **A clean series hash.** The DS store defines its own versioned, language-independent hash instead of
-  inheriting the gateway's ingestion hashes (§7.1).
+**Requirements**
+
+IDs use the `REQ-` prefix to avoid clashing with the risks R1–R3 (§20).
+
+| # | Requirement | Acceptance criterion | Where addressed |
+|---|---|---|---|
+| REQ-1 | **Compatible with Apache DataFusion and Arrow Flight** in the future, through a **thin integration layer**. **Vector decoders are pluggable.** | A DataFusion `TableProvider` built on the shared reader library reads labels **and values** as Arrow arrays, with no FiloDB query engine involved. Leaf results can stream as Arrow record batches over Flight. A new vector encoding is supported by registering a decoder, not by changing the reader. | §9.8: cell-codec and vector-decoder SPI keyed by the `BinaryVector` wire-format header (D27); Java and Rust reference decoders; reader library produces Arrow. Labels files are plain Parquet (§9.1). |
+| REQ-2 | **Efficient, durable, widely adopted file format**, with libraries for the important languages (at least Java, Rust, Python, C++). Candidates: **Parquet**, **Vortex**, **F3**. | Format choice recorded with a comparison of the candidates on performance, adoption, library support and stability | Parquet chosen (§9). The candidates aren't compared in this doc. |
+| REQ-3 | **Evolvable columnar format**: adopt new encodings and layouts without major architectural changes | A new encoding, cell layout or container format can be introduced for new days only, and old and new days mix in one query | Self-describing files, `formatVersion`, `cellLayout`, per-file windows and bucket bits, N/N−1 readers (§8.3, §9.7); pluggable cell codecs and vector decoders (§9.8, D27) |
+| REQ-4 | **Readable by Spark, Flink, Trino** and similar engines for XL analytics beyond PromQL, through **thin, pluggable integration layers** | Each engine reads a day range's labels and values through a connector that only adapts the shared reader library to the engine's source API (discovery, splits, pushdown); decoding lives in the pluggable decoders, not in the connector | §9.8: shared reader library (manifest discovery, row-aligned labels + chunks join, decode to Arrow) and per-engine connectors: DataFusion, Spark DataSource V2, Trino connector, Flink source |
+| REQ-5 | **10 concurrent PromQL queries for a single workspace**, since several users load large dashboards at the same time | Ten concurrent large-dashboard queries on one workspace meet the latency SLO, cold and warm | Burst gate (cell-wide 10 QPS of 30-day dashboards, §16, §20 P6); per-pod limits (§12.2); segment cache (§17) |
+| REQ-6 | **Fewer object-store GETs per cold query** | Cold GETs per query class tracked against a target (§18.4) | Combined cells (D20), per-row offsets (D25), coalescing (§12.2), 3 windows (D22); full fan-out (D23); range-aware fan-out open (O-16) |
+| REQ-7 | **PUT throughput within limits**, for cost and performance | PUTs per day per cell modelled and within budget | Daily job, ~600 objects per day per cell (§10, §18.2) |
+| REQ-8 | **Low-latency distributed PromQL execution**: (a) efficient but not excessive compaction; (b) highly cacheable manifests and footers that lead quickly to files and offsets; (c) smart storage and caching of indexes, to avoid unnecessary scans; (d) minimal IO of irrelevant data; (e) parallel fetch of relevant data | Query latency SLOs per class met in Phase 1 | (a) one write per day, no compaction; weekly compaction deferred. (b) D15, §8.3, §11.2. (c) blooms, page index, catalog, segment cache (§11.4, §17). (d) bucket slices, D25 (§7.3, §12.3). (e) fan-out, day parallelism, parallel GETs (§7.4, §12.4, §17.3). |
+| REQ-9 | **Time-bucketed**, so the oldest data can be deleted cheaply; this also reduces compaction | Deleting expired data is a prefix delete, with no rewrite | Day prefixes (§8.1, §8.2) |
+| REQ-10 | **No rigid schema**: series with different label sets coexist | Any label set is stored without loss, and no series is dropped for label shape alone | Hybrid labels: dedicated columns plus overflow map (D2, D19, §9.1) |
+| REQ-11 | **Multiple value columns per series** | Every downsample schema (gauge min/max/sum/count/avg, counters, histograms) is stored and read | Combined cell holds every vector of the series' schema (D20, §9.2) |
+| REQ-12 | **Staged adoption**: vet with dual-write in a few production partitions, then store downsampled data in S3 for **new Mosaic partitions (cells)**, which then need no Cassandra downsample keyspace or cluster | Phase 1 exit criteria met; new partitions run with the object store only | Rollout (D6, §16) |
+| REQ-13 | **Dashboard latency** competitive with today, and better for long ranges | Object-store p50 and p99 per query class within the agreed SLO relative to Cassandra DS | Phase 1 exit criteria (§16); load tests (§20 P6) |
+| REQ-14 | **Bounded memory and IO per query**, failing fast before the bulk of the IO | Every limit check rejects before the IO it claims to precede | Guardrails (below), G0–G7 (§14), per-query budgets (§12.4) |
+| REQ-15 | **Repeated and overlapping queries served from local disk** | Repeat loads of a cached dashboard issue ≈ 0 S3 GETs | Read-through segment cache (D26, §17) |
+| REQ-16 | **No changes to the query engine below `scanPartitions`** | Range functions and transformers run unchanged on `ReadablePartition`s | §1, §13 |
+| REQ-17 | **Elastic query parallelism**: the query shard count is configuration, not data layout | Changing N needs no data rewrite and gives identical results | Bucket ranges (§7.2, D18); elasticity tests (§20) |
+| REQ-18 | **A clean series hash**: the DS store defines its own versioned, language-independent hash instead of inheriting the gateway's ingestion hashes | Job and planner agree on checked-in test vectors | `SeriesHashing` v1 (D24, §7.1) |
 
 **Non-goals (v1)**
 - Cutting existing partitions over from Cassandra DS to the object store (routing between stores,
@@ -150,6 +163,8 @@ flowchart LR
 | D24 | **`SeriesHashing` v1**: a new DS-owned colocation hash, XXH64 over sorted, length-prefixed label key/value bytes, target-schema-aware, versioned per file. Shared only by the Spark job and the DS planner; no parity with the gateway. | Decided |
 | D25 | **Per-row cell offsets**: the labels file stores, per resolution and window, each row's byte offset and length in the chunks file (`s_off_*`, `s_len_*`). Leaves fetch exactly the cells of their matched rows, independent of chunk page boundaries and of N. Chunk cells stay OPTIONAL; pages stay 1 MiB. | Decided |
 | D26 | **Read-through segment cache on local disk** for labels and chunks files: fixed aligned segments of immutable files (1 MiB labels, 128 KiB chunks), parallel S3 fetch of misses, segmented-LRU eviction, write-behind admission. Replaces the label-block and chunk single-flight caches (§17). | Proposed |
+| D27 | **Pluggable cell codecs and vector decoders.** Cells are parsed by a `CellCodec` chosen by the footer's cell layout; each vector is decoded by a `VectorDecoder` chosen by its `BinaryVector` wire-format header. Java and Rust reference decoders. A shared reader library produces Arrow, so engine integrations (DataFusion, Spark, Trino, Flink) are thin connectors (§9.8). | Proposed |
+| D28 | **Retention is configuration.** TTLs per resolution are configurable (e.g. 5m extended to 2 years). Metadata, bootstrap and limits scale with the configured retention, and queries over the full retention are bounded by per-query limits, including a pre-IO GET budget (§8.2, §14, §15). | Proposed |
 
 ---
 
@@ -449,6 +464,17 @@ s3://filodb-ds-<cell>-<region>/<root>/<dataset>/            (one bucket per regi
 
 ### 8.2 Retention
 
+- **TTLs are configuration (D28).** Each resolution's TTL comes from the dataset's downsample config
+  (`ttls`, today 30 days for 1m and 183 days for 5m). Nothing in the format, layout or reader assumes a
+  particular retention:
+  - **Extending a TTL** (e.g. 5m to 2 years) is a config change. The retention job stops deleting those
+    days, and the reader's resolution choice uses the new TTL.
+  - **Shortening a TTL** makes the retention job delete the newly expired days or resolution files.
+  - **Adding a resolution** (e.g. 1h for multi-year ranges) applies to new days. Older days can be
+    backfilled by a rollup job that reads the existing 5m files from S3; raw data isn't needed. A
+    resolution is only selected for ranges where it exists (its effective TTL starts at its first day).
+  - What scales with retention, and how it is bounded, is in §11.2 (metadata), §14 (limits) and §15
+    (long-range cost).
 - **Day expiry.** Delete `day=D/` once D is older than the longest-retained resolution.
 - **Shorter resolutions** (e.g. `chunks.1m` at 30d): an S3 lifecycle rule filtered by object tag
   `res=1m`, or the retention job where tag filters aren't available (O-2).
@@ -677,7 +703,70 @@ writer records `tailOffset`, `tailLength` and `fileSize`, and copies the tail in
 ### 9.7 Evolution
 
 Files are self-describing: dedicated labels, window config, bucket bits and cell layout are all per file.
-Readers support format versions N and N−1.
+Readers support format versions N and N−1. New cell layouts and vector encodings are added through the
+pluggable codecs and decoders in §9.8, for new days only.
+
+### 9.8 Interoperability: pluggable decoders and thin integration layers (D27)
+
+The values in a cell are FiloDB `BinaryVector`s (D1, D20), which no engine reads natively. Instead of
+changing the storage format, the design puts all format knowledge in one **shared reader library**
+with **pluggable decoders**, and keeps each engine integration a thin adapter.
+
+```
+ engine connectors (thin)    DataFusion TableProvider │ Spark DataSource V2 │ Trino connector │ Flink source │ FiloDB leaf
+                             ── discovery, splits, filter pushdown, Arrow hand-off; no format logic ──
+ shared reader library       manifest → files → row ranges; label filters (§11.4); row-aligned labels ⇔ chunks join;
+                             range fetch through the segment cache (§17) or direct
+ cell codec (pluggable)      keyed by footer filodb.cell.layout + version; v1 "combined": [info][vector₀]…[vectorₘ₋₁] × k
+ vector decoders (pluggable) keyed by the BinaryVector wire-format header (major type, subtype):
+                             delta-delta longs, NibblePack doubles, ints, histograms (2D-delta, section-delta, exponential) …
+                                                               ▼
+                             Arrow arrays (external engines, Flight)   or   RawChunkSet zero-copy (FiloDB query path)
+```
+
+**Contracts**
+- **`CellCodec`** splits a cell into chunk records and, per record, the byte slice of each vector, in
+  the column order of the row's schema (`s_schema`). It is chosen by `filodb.cell.layout` and its
+  version, so a new layout is a new codec registered for new days.
+- **`VectorDecoder`** decodes one vector's bytes into an Arrow array (`Timestamp`/`Int64`/`Float64` for
+  primitives; for histograms a struct of bucket scheme plus a list of counts, O-21). It is chosen by the
+  2-byte wire-format header that every `BinaryVector` already carries
+  (`core/src/main/scala/filodb.memory/format/WireFormat.scala`). An unknown header fails with an error
+  naming the encoding; it never yields wrong data.
+- **Self-describing schemas.** The footer's `filodb.schemas` holds, per schema ID, the column names and
+  types, so an external reader needs no FiloDB config to know what a cell contains.
+- **Registration.** Java uses `ServiceLoader`; Rust uses a static registry in the decoder crate. A new
+  encoding ships as a new decoder in both, and old readers reject it clearly (REQ-3).
+- **FiloDB's own query path** uses the same cell codec but keeps its native zero-copy readers
+  (`RawChunkSet`, §12.3). Arrow decoding is only for external engines and Arrow Flight, so the PromQL
+  path doesn't regress.
+
+**Reference implementations**
+- **Java:** wraps the existing `BinaryVector` readers. Used by Spark, Trino and Flink connectors, and by
+  leaves that return Arrow batches over Flight.
+- **Rust:** a new crate under `core/src/rust`, for DataFusion, with Python (pyarrow) bindings. Differential
+  tests against the Java decoders on every encoding.
+
+**What the reader library exposes**
+- `listSplits(dataset, timeRange, ws/ns filters)` → splits of `(day, file set, row range)`, aligned to
+  bucket ranges, so engines get parallelism without knowing the layout.
+- `read(split, labelFilters, columns)` → Arrow batches in two shapes:
+  - **series:** `ws`, `ns`, `metric`, `labels: map<string,string>` (dedicated and overflow merged), `schema`,
+    `coloc_hash`, `min_ts`, `max_ts`;
+  - **samples, one table per schema** (e.g. `ds-gauge`: `timestamp, min, max, sum, count, avg`), keyed by
+    series. Different schemas have different value columns (REQ-11), so a table per schema avoids a sparse
+    union; a new schema is a new table.
+- Pushdown: ws, ns, metric and label Equals/In/regex, and the time range (windows and `s_min_ts`/`s_max_ts`).
+
+**What a connector does** (and nothing more): map the engine's table and split API onto `listSplits`,
+pass pushdown filters, and hand over Arrow batches — natively in DataFusion, through
+`ArrowColumnVector` in Spark, and through Arrow-to-page and Arrow-to-`RowData` adapters in Trino and
+Flink. It contains no file-format or decoding logic, so format changes never touch connectors.
+
+**Trade-off.** External engines pay decode CPU on every read, which suits batch analytics. The PromQL
+path keeps the combined cells and exact offsets (D20, D25). Table discovery goes through FiloDB
+manifests; a catalog facade (e.g. Iceberg) is open (O-22), because Iceberg can't express two
+row-aligned files as one table.
 
 ---
 
@@ -844,6 +933,10 @@ sequenceDiagram
 
 - Every pod caches **all** days' manifests and tail packs, because every file holds every bucket. That's
   about 366 GETs per pod per bootstrap, and a few GB on disk (§18.3).
+- **Metadata scales with configured retention (D28).** At 2 years it is about 1.5k bootstrap GETs and
+  12–24 GB of disk per pod. `eager-metadata-days` (default: all) bounds what is loaded at bootstrap;
+  older days' manifests and tail packs are fetched on the first query that touches them and kept in a
+  disk LRU. The pod is ready once the eager window is present.
 - **Heap:** compact manifests plus parsed footers in an LRU bounded by bytes (512 MiB).
 - A PVC for the cache directory makes restarts warm.
 
@@ -1073,7 +1166,8 @@ classDiagram
 ```
                        IO performed so far                          check
   ┌──────────────────────────────────────────────────────────┐
-  │ G0  plan: days × files ≤ max-files-per-query             │  none (cached manifests)
+  │ G0  plan: days × files ≤ max-files-per-query;            │  none (cached manifests)
+  │     est. GETs (leaves × files × windows) ≤ max-gets      │
   │ G1  manifest rows × (bucket share of leaf) upper bound   │  none
   ├──────────────────────────────────────────────────────────┤
   │ G2  after label filter in slice: max_d(rows) > series    │  s_bucket + filter-column label pages
@@ -1086,6 +1180,10 @@ classDiagram
   └──────────────────────────────────────────────────────────┘
 ```
 
+- **GET budget (G0, D28).** From the cached manifests the planner estimates the query's cold GETs
+  (leaves × day files × windows touched, plus label slices) and rejects queries above
+  `max-gets-per-query`. The estimate assumes a cold cache, so the outcome doesn't depend on cache state
+  (§17.7). This is what keeps queries over a long configured retention within bounds (§15).
 - **Limits are per leaf**, as today: `enforcedLimits` and `warnLimits` from `plannerParams`, raising
   `QueryLimitException(reason)`.
 - **All bytes read count**, label pages included, whether they come from the segment cache or from S3.
@@ -1102,6 +1200,22 @@ classDiagram
   CPU-bound long ranges. The same split-and-stitch mechanism is already needed for target-schema change
   points (§7.5), so L2 reuses it.
 - **Resolution** is chosen per leaf as today. Mixed resolution per day is future work.
+- **Any range within the configured TTLs is planned (D28).** Whether it runs is decided by the
+  per-query limits before chunk IO: series (G2, G5), samples (G3), bytes (G4) and GETs (G0).
+
+**Worked examples** (cold cache, full fan-out N = 32, estimates from §18.1)
+
+| Query | Resolution | Samples | Chunk bytes | Cold GETs | Outcome with today's limits |
+|---|---|---|---|---|---|
+| 30 days, 1M series | 5m | ~8.6B (~270M per leaf) | ~36–108 GB | ~3k | Rejected pre-IO by G3/G4 unless limits are raised; aggregate in pre-agg instead |
+| 1 year, 500 series (pre-agg) | 5m, 3 windows | ~52M | ~0.2–0.7 GB | ~35k | Within sample and byte limits; GET budget decides |
+| 2 years, 500 series (pre-agg) | 5m, 3 windows | ~105M | ~0.4–1.3 GB | ~70k | Likely over the GET budget |
+| 2 years, 500 series (pre-agg) | 1h, 1 window | ~8.8M | small | ~23k | Near the budget |
+| 2 years, 500 series, 4 leaves sized from manifest stats (O-16) | 1h, 1 window | ~8.8M | small | ~2.9k | Well within |
+
+For long retention, GETs (leaves × days × windows), not bytes, are the binding cost of low-cardinality
+queries. A coarse resolution with one window (O-20) and fan-out sized from manifest stats (O-16) bring
+them into budget.
 
 ---
 
@@ -1370,7 +1484,7 @@ adds a GET.
 | Labels tails (30M rows; 2k-row pages on ~6 filter columns, 20k-row pages on ~110 sparse columns, plus 12 offset/length columns at 16 KiB pages) | ~10–25 MB | ~2–4.5 GB |
 | Chunks tails (combined cells, 3 window columns, 1 MiB pages, 2 resolutions) | ~3–8 MB | ~0.5–1.5 GB |
 | **Total local disk** | | **≈ 3–6 GB per pod** (unchanged in practice) |
-| Bootstrap GETs per pod | 2 per day | **~366** |
+| Bootstrap GETs per pod | 2 per day | **~366** (~1.5k and 12–24 GB of metadata at 2 years, §11.2) |
 | Segment cache (separate, disposable; NVMe preferred) | — | 250 GiB per pod, filled on demand (§17) |
 
 The segment cache is not part of bootstrap. A pod is ready once its metadata is present; the segment
@@ -1535,6 +1649,7 @@ filodb.objectstore-downsample {
       # "5m" { count = 1 }              # example override for a coarse resolution
     }
     data-compression = "uncompressed"   # D21: uncompressed (default) | zstd
+    cell-layout = "combined"            # D27: selects the CellCodec; decoders keyed by BinaryVector header
     zstd-level = 1                      # used only when data-compression = zstd
   }
   writer {
@@ -1585,6 +1700,8 @@ filodb.objectstore-downsample {
       index-checkpoint-interval = 5m
     }
     metadata-queries-enabled = false    # D13
+    eager-metadata-days = 0             # 0 = all retained days; older days loaded on demand (D28)
+    max-gets-per-query = 20000          # G0: estimated cold GETs (D28)
   }
   query-sharding {
     num-shards = 32                     # D18: N, power of two ≤ 2^bucket-bits; independent of raw num-shards
@@ -1626,6 +1743,8 @@ flowchart LR
 - `AlignedParquetFileSetWriter`, `ParquetTail`, `PageDecoder` (zero-copy; zstd path), the combined-cell codec,
   cell-offset tracking in the writer and offset-based range fetch in the reader (D25), `RangePlanner`,
   `ObjectStoreClient`.
+- `CellCodec` and `VectorDecoder` SPIs with the Java reference decoders and the `combined` v1 codec
+  (D27, §9.8). The FiloDB query path uses the codec; Arrow decoding is exercised by tests.
 - `SegmentCache` (D26, §17): slab store, SLRU index with checkpoint and recovery, in-flight table,
   write-behind admission, pinning. It sits between the reader and `ObjectStoreClient`.
 - JMH benchmarks:
@@ -1665,6 +1784,12 @@ G0–G7.
 written days, run with a **cold** segment cache (the sizing case). Tune N, the per-resolution window
 counts, fan-out overrides, the coalescing parameters and the segment sizes and pool sizes.
 
+**P7 – Interop (after the PromQL path; D27, §9.8):**
+- shared reader library (`listSplits`, `read` → Arrow);
+- Rust decoder crate with Python bindings, differential-tested against Java;
+- connectors, in order: DataFusion `TableProvider`, Spark DataSource V2, then Trino and Flink;
+- Arrow batches from leaves over Flight.
+
 **Testing**
 
 | Area | Tests |
@@ -1679,6 +1804,8 @@ counts, fan-out overrides, the coalescing parameters and the segment sizes and p
 | Limits | Each G-check rejects before the IO it claims to precede (IO counters) |
 | Elasticity | Changing N at runtime gives identical results |
 | Segment cache | Results are identical with the cache cold, warm, partially warm and disabled. Concurrent misses on one segment issue one GET. A gap smaller than `coalesce-max-gap` over cached segments stays one GET. Cells straddling a segment boundary decode correctly. Pinned slots are never evicted. Index recovery after a crash loses no valid slot and never serves a partial one. Limit outcomes don't change with cache state. |
+| Interop | Java and Rust decoders produce identical Arrow arrays for every wire-format type and schema, including histograms and empty vectors. An unknown header fails clearly. Each connector returns the same series and samples as the PromQL path for the same day range (DataFusion, Spark, pyarrow first). |
+| Retention | Extending and shortening a TTL, and adding a resolution, change what is selected and deleted without touching other days. Days outside `eager-metadata-days` load on demand. G0 rejects over-budget queries before any IO. |
 | Faults | Latency, 5xx/`SlowDown`, truncation, mid-query generation swap, expired-resolution 404, segment-cache disk full, slow disk and corrupted slots (re-fetched) |
 
 ---
@@ -1706,7 +1833,10 @@ counts, fan-out overrides, the coalescing parameters and the segment sizes and p
 | O-13 | How the raw cluster handles a target-schema change within a query range today; reuse it for §7.5 | Verify |
 | O-14 | Audit the planner and coordinator for assumptions that DS `numShards` == raw `numShards` | P5 |
 | O-15 | Is the `SeriesHashing` bucket distribution uniform on real data, and how much skew do coarse target schemas cause (§7.5)? Check with the bucket-size histogram. | P2 validation |
-| O-16 | Range-aware fan-out (fewer leaves for long ranges, §18.5): adopt after measuring latency vs request count in P6? | Evaluate in P6 |
+| O-16 | Range-aware fan-out: size the leaf count from manifest stats (`rowCount`, `samplesPerRes`) so long, low-cardinality ranges use few leaves (§15, §18.5) | Needed for long configured retention (D28); design in P5, tune in P6 |
+| O-20 | Coarse resolution (e.g. 1h, 1 window per day) for retention beyond ~6 months, and its backfill by a rollup job over existing 5m files (§8.2) | Decide with the retention targets |
+| O-21 | Arrow mapping for histograms (bucket scheme, exponential histograms) in the decoders | P7 |
+| O-22 | Catalog facade (e.g. Iceberg) so engines can discover days without the FiloDB reader library | Later; Iceberg can't express row-aligned file pairs |
 | O-19 | Chunk page granularity vs leaf slices | **Resolved: per-row cell offsets (D25).** Rejected alternatives: cutting pages at bucket-range boundaries (ties the layout to N; multiplies chunk pages and the offset index every pod caches) and REQUIRED cells (unnecessary once offsets are stored). |
 
 ### Deferred
