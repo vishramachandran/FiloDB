@@ -16,7 +16,7 @@
 6. [Data Model: One File per Resolution](#6-data-model-one-file-per-resolution)
 7. [Storage Layout, Manifests and Commit](#7-storage-layout-manifests-and-commit)
 8. [Series Section](#8-series-section)
-9. [Sample Sections and Encodings](#9-sample-sections-and-encodings)
+9. [Data Section and Encodings](#9-data-section-and-encodings)
 10. [Row Blocks and Segment Order](#10-row-blocks-and-segment-order)
 11. [Histograms (Iteration 2)](#11-histograms-iteration-2)
 12. [Writer: Daily Spark Job](#12-writer-daily-spark-job)
@@ -75,9 +75,9 @@ flowchart LR
   self-contained file**, so it has its own TTL: a series section (labels and keys) at the head, then the
   samples, one row per series. A **file set** is the 5m and 1m files of one key range, written by one
   task. Within a file, **zones** (row blocks) carry min/max statistics and a sparse sort-key index, so a
-  lookup jumps to the few zones that can match (§8.5). Each row holds per-window `List` columns
+  lookup jumps to the few zones that can match (§8.5). Each row holds `List` columns
   (`ts: List<i64>`, values: `List<f64>`), and a leaf's slice is the same row range in the series and
-  sample sections, so no per-series offsets are stored.
+  data sections, so no per-series offsets are stored.
 - **Reader.** The downsample cluster has **N query shards** (default 32), independent of the raw
   cluster's ingestion shards. Query shard *k* owns a contiguous vShard range, which is one contiguous row
   range per (ws, metric, ns) run. Changing N requires no data rewrite. A Rust reader behind a thin Scala
@@ -105,10 +105,10 @@ flowchart LR
 |---|---|---|---|
 | REQ-1 | **Readable by DataFusion and Arrow Flight** through a thin layer | A DataFusion table reads labels and values as Arrow, with no FiloDB query engine | Native typed samples (§6, §9); reader library produces Arrow (§17) |
 | REQ-2 | **Efficient, durable, widely adopted format** with Rust, Python, Java and C++ libraries | Format choice recorded with its trade-offs | Vortex (V-D1, §18) |
-| REQ-3 | **Evolvable**: new encodings and layouts without architectural change | A new encoding or layout applies to new days, and old and new days mix in one query | Per-file version, encoding set and window config (§18) |
+| REQ-3 | **Evolvable**: new encodings and layouts without architectural change | A new encoding or layout applies to new days, and old and new days mix in one query | Per-file version, encoding set and time span (§18) |
 | REQ-4 | **Readable by Spark, Trino, Flink** and similar engines through thin connectors | Each connector adapts the shared reader library; no format logic in connectors | §17 |
 | REQ-5 | **10 concurrent PromQL queries for one workspace** (large dashboards) | Ten concurrent large-dashboard queries meet the latency SLO, cold and warm | Burst gate (§19); per-pod limits (§14.5); segment cache (§16) |
-| REQ-6 | **Few object-store GETs per cold query** | Cold GETs per query class tracked against a target | vShard slices (§5), row alignment, vShard-aligned row blocks and window/block-major segments (§10), coalescing (§14.5) |
+| REQ-6 | **Few object-store GETs per cold query** | Cold GETs per query class tracked against a target | vShard slices (§5), row alignment, vShard-aligned row blocks and section/block-major segments (§10), coalescing (§14.5) |
 | REQ-7 | **PUT volume within budget** | PUTs per day per cell modelled | Daily job, about 1.7k–3.4k objects per day per cell (§7.1) |
 | REQ-8 | **Low-latency distributed execution**: cacheable metadata, minimal irrelevant IO, parallel fetch | Latency SLOs per query class | Manifests and tail packs (§7.3), slices (§5.3), segment cache (§16) |
 | REQ-9 | **Time-bucketed**, so expired data is a cheap delete | Expiry needs no rewrite and no full-bucket listing | Per-day manifests, per-resolution files, tag-based lifecycle rules (§7.2) |
@@ -137,12 +137,12 @@ flowchart LR
 | # | Decision | Status |
 |---|---|---|
 | V-D1 | Container: **Vortex** files | Proposed |
-| V-D2 | **Native typed samples** as per-series lists (`ts: List<i64>`, values `List<f64>`, one list per series per window); no `BinaryVector` blobs | Proposed |
+| V-D2 | **Native typed samples** as per-series lists (`ts: List<i64>`, values `List<f64>`, one list per series per file); no `BinaryVector` blobs | Proposed |
 | V-D3 | **Iteration 1 uses only existing Vortex encodings.** Custom encodings (e.g. delta-delta, XOR, histogram-specific) can be added later for new days; files that use them need FiloDB's encoding plugin to be read (§17). | Proposed |
-| V-D4 | **One self-contained file per resolution** per file set (a key range of the day): a series section with labels and keys, a count section, then the sample windows. Labels are repeated in the 5m and 1m files, about 0.04–0.36% of data while the 1m files live. | Proposed |
-| V-D5 | **Each resolution's file expires on its own TTL**, and holds every window and only the schemas present in it | Proposed |
-| V-D6 | **Rows aligned within a file**: row *i* of the sample section is row *i* of the series section. There is no alignment across files; a series with no data at a resolution is simply absent from that file. | Proposed |
-| V-D7 | **Row blocks cut at vShard boundaries** (bounded by min/max samples per block) and **window-major, block-major segment order** (§10) | Proposed; feasibility is spike V-S2 |
+| V-D4 | **One self-contained file per resolution** per file set (a key range of the day): a series section (labels, keys and per-series stats), then a data section (timestamps and values). Labels are repeated in the 5m and 1m files, about 0.04–0.36% of data while the 1m files live. | Proposed |
+| V-D5 | **Each resolution's file expires on its own TTL**, and holds the day's samples and only the schemas present in it | Proposed |
+| V-D6 | **Rows aligned within a file**: row *i* of the data section is row *i* of the series section. There is no alignment across files; a series with no data at a resolution is simply absent from that file. | Proposed |
+| V-D7 | **Row blocks cut at vShard boundaries** (bounded by min/max samples per block) and **section-major, block-major segment order** (§10) | Proposed; feasibility is spike V-S2 |
 | V-D8 | **Rust owns writer, reader, segment cache, S3 client and `SeriesHashing`.** Scala keeps Spark orchestration, `BatchDownsampler`, the shard, the planner and the query engine. | Proposed |
 | V-D9 | The reader hands samples to the JVM as **direct ByteBuffers in existing uncompressed FiloDB vector formats**, with synthesized chunk infos (§13.4) | Proposed |
 | V-D10 | An absent label is **missing** in the Variant; a present empty value is `""` | Proposed |
@@ -151,13 +151,13 @@ flowchart LR
 | V-D13 | Sort key `(ws, metric, ns, vShard, canonicalLabels)`; `vShard = colocHash >>> (64 − B)`. Metric precedes namespace because `_ns_` is optional in cross-namespace queries (§5.3). | Proposed |
 | V-D14 | **N = 32** query shards, **B = 8** vShard bits (up to 256 query shards without a rewrite) | Proposed |
 | V-D15 | **Full fan-out**: every query goes to all N query shards; target-schema queries go to one | Proposed |
-| V-D16 | **1 window per day (24h)** by default, configurable per resolution (any divisor of 24h); finer windows cost a GET each for little pruning benefit on long ranges | Proposed |
+| V-D16 | **One data section per file**, covering the file's span (a day; a compacted period later, §12.7). No sub-day windows: each would cost a GET for little pruning benefit on the long ranges this store serves. | Proposed |
 | V-D17 | Job runs **once a day**; atomic per-day commit through a `CURRENT` pointer | Proposed |
 | V-D18 | **Files per workspace, cut by size within it.** Every file belongs to one workspace. Within a workspace, the sorted run is split into file sets of about `target-file-bytes`, preferring metric boundaries, then (metric, ns), then vShard boundaries. Files span namespaces; there are no per-namespace files. Zones with min/max statistics and a sparse sort-key index prune within a file (§8.5). One bucket per region. | Proposed |
 | V-D19 | **Metadata queries return empty** on this store in v1 | Proposed |
 | V-D20 | **Retention is configuration**: TTLs per resolution; queries bounded by per-query limits including a GET budget | Proposed |
 | V-D21 | **Read-through segment cache on local disk**, partitioned by shard affinity | Proposed |
-| V-D22 | Each file has a **count section** after its series section (per-row sample counts per window). The sample-count limit G3 uses footer block counts as an upper bound and reads the count section only when that bound fails. | Proposed |
+| V-D22 | Each series row carries its **sample count** (`dpCount: u32`) in the series section, so the sample-count limit G3 is checked exactly during lookup, before any sample bytes and with no extra GET | Proposed |
 | V-D23 | Labels (other than `_ws_`, `_ns_`, metric) are one **`labels` column of type Variant**, shredded per file (§8.2). Gated by spike V-S5; fallback is a map plus promoted columns. | Proposed |
 | V-D24 | The shredded keys come from a **pluggable `LabelPromotionProvider`** that returns a workspace's frequently filtered labels, merged with always-shredded labels and a presence-coverage baseline (§8.3) | Proposed |
 | V-D25 | **Hashed object-store paths**: data file keys start with 20 bits of deterministic entropy in base2 directories, as in Iceberg's object-store layout. Manifests stay at readable per-day paths. (§7.1) | Proposed |
@@ -274,7 +274,7 @@ inside one metric run:
   delete, and keeps label promotion per workspace (§8.3).
 
 - Query shard *k* of N (N = 2^n ≤ 2^B) owns vShards `[k·2^(B−n), (k+1)·2^(B−n))`. That is one
-  contiguous row range per (ws, metric, ns) run, the same in the file's series and sample sections.
+  contiguous row range per (ws, metric, ns) run, the same in the file's series and data sections.
 - **A large run split across files** is cut at a vShard boundary, so each file holds a vShard sub-range
   of it. A leaf skips files whose key range lies outside its vShards, so it still reads about one file
   per run.
@@ -331,13 +331,13 @@ Start at N = 32, B = 8. N can change later without rewriting data; raising B for
 ## 6. Data Model: One File per Resolution
 
 Each resolution has one file per key range, with one row per series that has data at that resolution.
-The file has a **series section** (labels and keys, §8), a **count section**, and one **sample section**
-per window (§9); the figure in §10 shows the layout.
+The file has two sections: a **series section** (labels, keys and per-series stats, §8) and a **data
+section** with the span's timestamps and values (§9); the figure in §10 shows the layout.
 
-- **Rows aligned within the file (V-D6).** Row *i* of every section is the same series. A series with
-  no samples in a window has a null row in that window. Files of different resolutions are independent:
+- **Rows aligned within the file (V-D6).** Row *i* of every section is the same series. Files of
+  different resolutions are independent:
   each carries its own series section, so nothing has to line up across them.
-- **Per-series lists (V-D2).** In each window, a series' timestamps and values are each one list:
+- **Per-series lists (V-D2).** In the data section, a series' timestamps and values are each one list:
   `ts: List<i64>` and `List<f64>` per value column. Physically, a Vortex `List` is an offsets array plus
   one flat child array holding all series' values back to back. The child arrays get the same
   encodings a flat column would (§9.3), so bytes and decode cost are the same as a long-format table.
@@ -345,14 +345,14 @@ per window (§9); the figure in §10 shows the layout.
 - **One file per resolution (V-D4, V-D5).** Each resolution's TTL is a file delete. Labels are
   repeated in each resolution's file: 1.2–6 GB per day, only while a day's 1m file lives (30 days), so
   about 0.04–0.36% of the 50–100 TB. A query reads one resolution, so it reads one copy.
-- **Schemas as nullable struct fields.** In each window, each downsample schema present in the file
+- **Schemas as nullable struct fields.** In the data section, each downsample schema present in the file
   is a nullable struct of its value lists. A row has data only in its own schema's struct; the others are
   null, which costs about nothing with Sparse or Constant encoding and validity. `ts` is shared by all
   schemas. Only schemas that occur in the file become columns, which keeps footers small; a typical
   workspace uses a handful.
-- **Count section (V-D22).** One `u32` per row per window: the series' sample count, or 0. The section is
-  written after the series section and before the windows, so the sample-count limit (G3) can be
-  checked exactly before any sample bytes are fetched (§15).
+- **Sample counts with the series (V-D22).** The series section carries each series' sample count
+  (`dpCount: u32`), so the sample-count limit (G3) is checked exactly from the series slice, before any
+  data bytes are fetched (§15).
 - **One table per file.** Labels and value lists are columns of the same table, so external engines
   read a file directly, with no join (§17).
 
@@ -419,9 +419,9 @@ s3://filodb-ds-<cell>-<region>/<root>/<dataset>/            (one bucket per regi
   workspace means deleting the files its manifest entries list, not a prefix delete.
 - **Paths use URL-safe escaping** of ws values.
 - **Generation in names**, so files are immutable. Readers only follow `CURRENT` → manifest.
-- **One file per resolution (V-D4).** The series section and the windows are sections of that file,
-  not separate files. The writer emits each section's segments contiguously (§10), so window pruning is
-  range pruning and a leaf pays one GET for its series slice and one per window touched. It also cuts
+- **One file per resolution (V-D4).** The series and data sections are parts of that file,
+  not separate files. The writer emits each section's segments contiguously (§10), so a leaf pays one
+  GET for its series slice and one for its samples. It also cuts
   per-file fixed costs: one footer per resolution file instead of one per section and schema.
 - **Object count.** With `target-file-bytes = 1 GiB` per file set (series plus all resolutions) and
   about 0.9–1.8 TB written per day (§23.2), size cuts give about 840–1,680 file sets per day per cell
@@ -474,13 +474,12 @@ message ResFile {                                                   // one self-
   string res = 1; string path = 2; FileTail tail = 3;
   uint64 rowCount = 4;                                              // series with data at this resolution
   repeated string schemas = 5;                                      // schemas present (struct fields)
-  repeated uint64 samplesPerWindow = 6; repeated uint64 bytesPerWindow = 7;
-  uint64 seriesSectionOffset = 8; uint64 seriesSectionLength = 9;   // labels and keys (§8)
-  uint64 countSectionOffset = 10; uint32 countSectionLength = 11;   // V-D22
+  uint64 samples = 6; uint64 sampleBytes = 7;                      // in the data section
+  uint64 seriesSectionOffset = 8; uint64 seriesSectionLength = 9;   // labels, keys, per-series stats (§8)
+  uint64 dataSectionOffset = 10; uint64 dataSectionLength = 11;     // timestamps and values (§9)
   uint32 zoneCount = 12;                                            // zones in the file's key index (§8.5)
   bytes contentDigest = 13;                                         // logical digest of the file's data (§12.6.3)
   int64 spanStartMs = 14; int64 spanEndMs = 15;                     // time span the file covers, [start, end); one day today
-  repeated int64 windowStartMs = 16;                                // window k covers [windowStartMs[k], windowStartMs[k+1] or spanEndMs)
 }
 message SortKey    { string ws = 1; string metric = 2; string ns = 3; uint32 vShard = 4; }   // prefix of the sort key
 message FileEntry {                                                 // one per file set, sorted by firstKey
@@ -501,7 +500,7 @@ message DayManifest {
   string dataset = 1; string day = 2; string generation = 3;
   uint32 formatVersion = 4; string container = 5; string vortexVersion = 6;   // V-D11
   repeated string encodingSet = 7;                                             // allowed encodings used
-  uint32 vShardBits = 8; map<string, uint32> windowsPerRes = 9;            // config the writer used; readers use ResFile spans
+  uint32 vShardBits = 8;
   uint32 hashVersion = 10; repeated string hashExcludedLabels = 11;            // §5.2
   repeated FileEntry files = 12; repeated NsInfo namespaces = 13;
   uint64 createdAtMs = 14; string previousGeneration = 15;                     // §12.6.2
@@ -571,7 +570,8 @@ sequenceDiagram
 | `coloc_hash` | u64 | Flat | Per-row fallback when N > 2^B; reassigning vShards |
 | `labels` | **Variant** (Vortex `ParquetVariant`), shredded (§8.2) | Per child, see §8.2 | All other labels |
 | `schema` | u16 | Dict / run-end | Downsample schema ID |
-| `min_ts`, `max_ts` | i64 | FastLanes delta / FoR + bit-packing | First and last sample in the day; time filter |
+| `min_ts`, `max_ts` | i64 | FastLanes delta / FoR + bit-packing | First and last sample in the span; time filter |
+| `dpCount` | u32 | RLE / Constant / bit-packing (mostly equal per metric, e.g. 288 at 5m per day) | Sample count; exact G3 check during lookup (V-D22) |
 
 - `_ws_`, `_ns_` and the metric stay top-level columns rather than Variant fields, because they drive
   routing, sorting and slicing.
@@ -685,7 +685,7 @@ inside a file must therefore be cheap and must not read the key columns of the w
   vShard range. At 4k–64k rows per zone, the index is a few hundred entries per file.
 - **Column zone maps** prune the remaining zones for other predicates: `min_ts`/`max_ts` for the time
   range, and shredded `typed_value` min/max for Equals/In on promoted labels (valid for skipping, §8.2).
-  The count section keeps zone maps too, which tightens the G3 bound (§15).
+  Zone maps on `dpCount` give a per-zone G3 bound before the slice is read (§15).
 - **Both live in the tail.** The key index is in `filodb.meta`, and the writer places the zone-map
   segments next to the footer, so both are in the tail pack every pod caches. Finding a slice needs no
   GET until the slice's own key-column segments (§5.3 steps 2–4), which are usually cache hits.
@@ -694,7 +694,7 @@ inside a file must therefore be cheap and must not read the key columns of the w
 
 ---
 
-## 9. Sample Sections and Encodings
+## 9. Data Section and Encodings
 
 ### 9.1 Shape
 
@@ -702,44 +702,31 @@ inside a file must therefore be cheap and must not read the key columns of the w
 file  <file>.<res>.vortex                           one row per series; row i is the same series in every section
   struct {
     <series columns>                                series section, written first (§8.1)
-    counts:  struct { n_w0: u32, …, n_w<W-1>: u32 }  count section (V-D22)
-    w0: struct {                                    one struct per window (§9.2), written as one section
-      ts: List<i64>,                                null when the series has no samples in w0
+    data: struct {                                  data section for the file's span (§9.2)
+      ts: List<i64>,
       <schema>: struct { <value col>: List<f64> | List<histogram>, … },   nullable; only schemas in the file
       …
     }
-    …
-    w<W-1>: struct { … }
   }
 ```
 
-- **Lists are sorted by `ts`**, and all value lists of a series in a window have the same length as its
+- **Lists are sorted by `ts`**, and all value lists of a series have the same length as its
   `ts` list. The writer asserts it.
 - **Example**, a file with gauges and Prometheus counters at 5m:
-  `w0: { ts, ds-gauge: { min, max, sum, count, avg }, prom-counter: { last } }`.
+  `data: { ts, ds-gauge: { min, max, sum, count, avg }, prom-counter: { last } }`.
   A gauge row has `prom-counter` null; a counter row has `ds-gauge` null.
 - **New schemas** in a file simply add struct fields for that day. Readers take field names from the
   footer and never assume a fixed set.
 
-### 9.2 Time windows (V-D16)
+### 9.2 Time span (V-D16)
 
-Windows are configured per resolution: `windowDuration = 24h / windowCount`, and the count must divide
-24h. The default is 1 window of 24h.
-
-| Window count | Pros | Cons |
-|---|---|---|
-| **1 (default)** | 1 sample GET per slice per day; smallest footers | A query shorter than a day reads the whole day's samples for its series (up to 24× for a 1h range) |
-| 3 (8h) | Short ranges read at most ⅓ of a day per edge | 3 sample GETs per leaf per day, for little benefit: the downsample store mostly serves long ranges |
-| 4–24 | Finer pruning | More GETs and larger footers for long ranges |
-
-- **Explicit window boundaries.** The writer derives windows from this config, but records each sample
-  file's span and window start times in the manifest (`ResFile.spanStartMs`, `windowStartMs`).
-  Readers use only those boundaries, never `24h / count` or the day start, so a file covering a week or a
-  month (compaction, §12.7) needs no format change. Window field names are generated; readers never
-  hard-code a count.
-- A count change is config-only and applies to new days; days with different counts mix in one query.
-- If short-range queries on this store become common, a finer window count can be set per resolution
-  for new days.
+- **One data section per file**, covering the file's span: one day today, a week or a month after
+  compaction (§12.7). A leaf pays one sample GET per file it touches.
+- **Explicit spans.** The manifest records each file's span (`ResFile.spanStartMs`, `spanEndMs`), and
+  readers use only that, never the day start, so a longer span needs no format change.
+- **Trade-off.** A query shorter than the span reads the span's samples for its series: up to 24× for a
+  1h range over a day. This store mostly serves long ranges, so this is accepted; sub-day sections would
+  cost a GET each.
 
 ### 9.3 Encodings
 
@@ -760,8 +747,7 @@ compressor picks per row block, restricted to the allowed set.
 
 | Column | Data shape | Preferred | Alternatives |
 |---|---|---|---|
-| List offsets | Monotone; steps ≈ samples per series per window | FastLanes delta → FoR → bit-packing | — |
-| Count section `n_w<k>` | Mostly equal per metric (e.g. 288 at 5m for 24h) | RLE / Constant / bit-packing | — |
+| List offsets | Monotone; steps ≈ samples per series per day | FastLanes delta → FoR → bit-packing | — |
 | Struct validity (other schemas) | Long runs of null | Run-end / Constant | — |
 | `ts` children | Regular steps (60 000 or 300 000 ms) within each list, with occasional gaps or extra points from period markers; restarts at each list | Sequence or piecewise sequence (V-O6); FastLanes delta → FoR → bit-packing | Pco (delta order 2) |
 | `min`, `max`, `sum`, `avg`, `last` (gauges) | Decimal-ish floats | ALP, cascading to FoR / bit-packing / RLE on the integer part | ALP-RD (non-decimal), Pco |
@@ -782,22 +768,54 @@ compressor picks per row block, restricted to the allowed set.
 
 ## 10. Row Blocks and Segment Order
 
-![File anatomy: one file per resolution with a series section and a sample section, and its section-major, block-major byte order](images/file-anatomy.svg)
+![File anatomy: one file per resolution with a series section and a data section, and its section-major, block-major byte order](images/file-anatomy.svg)
 
-*A leaf's slice is the same rows in the series and sample sections of a file, and section-major,
-block-major order makes each one byte range: one GET for the series slice and, with the default single
-24h window, one for the samples per day.*
+*A leaf's slice is the same rows in the series and data sections of a file, and section-major,
+block-major order makes each one byte range: one GET for the series slice and one for the samples per
+day.*
 
 Terms: a **row block** is a contiguous range of rows that the writer compresses together (a Vortex
 chunk). Each column of a block is stored as one or more **segments**, the unit Vortex reads. "Chunk"
 in FiloDB's own sense (a `ChunkSet`) appears only in the JVM handoff (§13.4).
 
+A **section** is this proposal's term, not a Vortex concept. A Vortex file is a sequence of segments
+plus a footer with the schema, the layout tree and a segment map (offset and length of each segment);
+the writer decides where segments go. A section is a group of top-level columns whose segments the
+writer places in one contiguous region of the file, ordered by row block:
+- the **series section** holds the segments of `ws`, `metric`, `ns`, `vShard`, `coloc_hash`, `labels`,
+  `schema`, `min_ts`/`max_ts` and `dpCount`;
+- the **data section** holds the segments of the `data` struct (`ts` and the value lists).
+
+To a stock Vortex reader the file is still one table with ordinary columns; sections exist only in byte
+placement and in the manifest's `seriesSectionOffset` / `dataSectionOffset`, which FiloDB uses to plan
+IO. Placing segments this way needs a custom layout strategy and segment sink (spike V-S2); the
+fallback is a file per section (V-R1).
+
+**Columns of a file** (one file per resolution; one row per series; §8.1 and §9.1 have the details):
+
+| Section | Column | Type | Contents |
+|---|---|---|---|
+| Series | `ws` | Utf8 | Workspace; constant per file |
+| Series | `metric` | Utf8 | Metric name; sort key |
+| Series | `ns` | Utf8 | Namespace; sort key |
+| Series | `vShard` | u16 | Top B bits of `coloc_hash`; sort key and slice location |
+| Series | `coloc_hash` | u64 | Colocation hash (`SeriesHashing` v1) |
+| Series | `labels` | Variant (shredded) | All other labels |
+| Series | `schema` | u16 | Downsample schema ID |
+| Series | `min_ts`, `max_ts` | i64 | First and last sample in the span |
+| Series | `dpCount` | u32 | Number of data points in the span; exact G3 check |
+| Data | `data.ts` | `List<i64>` | Timestamps of the series' data points |
+| Data | `data.<schema>.<value>` | `List<f64>` | One list per value column of the series' schema, e.g. `ds-gauge`: `min`, `max`, `sum`, `count`, `avg`; `prom-counter`: `last`; null for other schemas |
+| Data | `data.<schema>.<histogram>` | `List<filodb.histogram>` | Histogram schemas (§11) |
+
+Every column is cut into the same row blocks within its section; the rules below decide where.
+
 A leaf's slice is one contiguous row range per (ws, metric, ns) run: its vShards (§5.3). Row alignment
-within the file makes it the same row range in the series section and in every window section. Three
+within the file makes it the same row range in the series section and in the data section. Three
 writer rules keep a slice at about one GET per section and few wasted bytes.
 
 **Rule 1: row blocks cut at vShard boundaries (V-D7).**
-- Within each (ws, metric, ns) run, the writer cuts row blocks at vShard boundaries. In sample sections
+- Within each (ws, metric, ns) run, the writer cuts row blocks at vShard boundaries. In data sections
   it merges small vShards until a block holds `min-block-samples` and splits large vShards at
   `max-block-samples`. The series section uses `min-block-rows` / `max-block-rows`.
 - Every leaf slice is a union of whole vShards for any N ≤ 2^B, so slice edges fall on block edges
@@ -814,20 +832,17 @@ writer rules keep a slice at about one GET per section and few wasted bytes.
 **Rule 2: section-major, block-major segment order.**
 - By default, columnar writers emit each column's blocks together, so a slice across about 6–10 columns
   becomes 6–10 separate byte ranges spread across the file.
-- The writer instead emits the series section, the count section, then one section per window, then
-  the footer (figure above).
+- The writer instead emits the series section, the data section, then the footer (figure above).
 - Within a section, all columns of block *k* come before block *k*+1, so a slice's rows in one section
   are **one contiguous byte range: one GET per section per leaf**. The series and sample ranges could be
   fetched in one GET when metadata-only limit checks pass (V-O25).
   - Columns of schemas absent from the slice are null runs of near-zero size inside that range.
   - The coalescer skips a large unneeded column inside a block only if it is past `coalesce-max-gap`.
-- The count section is tiny and is read only when the G3 bound requires it (§15).
-- **Writer mechanics.** Window sections are produced in parallel as series are appended. The writer
+- **Writer mechanics.** Sections are produced in parallel as series are appended. The writer
   spools each section's segments to a local temp file and concatenates them at close, recording final
   segment offsets in the footer.
 - **Feasibility is open (spike V-S2).** This needs a custom Vortex `LayoutStrategy` and segment sink.
-  Without block-major order, GETs per slice multiply by the number of columns. Without window sections,
-  window pruning is lost.
+  Without block-major order, GETs per slice multiply by the number of columns.
 
 **Rule 3: aligned row counts.** Every section of a file has the same row count, enforced at close
 (§12.4).
@@ -839,10 +854,10 @@ footer bytes per day ≈ Σ_files (Σ_sections blocks_s × columns_s × bytes_pe
 blocks_s            ≈ Σ_(ws,metric,ns)-runs min(2^B, samples_run / min-block-samples), small runs merged   (≥ samples / max-block-samples)
 ```
 Only schemas present in the file become columns (§6), which keeps `columns_s` to roughly 8–20 per
-window. Size-only cuts don't change the total block count per day; they only change how blocks are
+section. Size-only cuts don't change the total block count per day; they only change how blocks are
 grouped into files, so fewer, larger footers with the same total size.
 
-Starting values to tune: sample sections `min-block-samples = 8k`, `max-block-samples = 128k`; series
+Starting values to tune: data sections `min-block-samples = 8k`, `max-block-samples = 128k`; series
 sections `min-block-rows = 4k`, `max-block-rows = 64k`.
 
 ---
@@ -853,8 +868,8 @@ Placeholder. This section will be designed in the next iteration.
 
 - **Logical type.** A Vortex extension type, `filodb.histogram`, over something like
   `Struct{ scheme: u32, counts: FixedSizeList<f64> | List<f64> }`. Bucket schemes are deduplicated per
-  file and referenced by ID. In sample sections the column is `List<filodb.histogram>` per series per
-  window, like the other value lists. Exponential histograms (`otel-exp-delta-histogram`) get their own type
+  file and referenced by ID. In data sections the column is `List<filodb.histogram>` per series,
+  like the other value lists. Exponential histograms (`otel-exp-delta-histogram`) get their own type
   (`scale`, `zero_count`, positive and negative offset plus counts).
 - **Physical encoding.** Expected to be a **custom Rust encoding**, e.g. delta across time per vShard
   plus delta across vShards, then bit-packing. That is the native counterpart of FiloDB's 2D-delta and
@@ -936,7 +951,7 @@ Only part keys (~0.2–1 KB each) are shuffled. Raw chunks are read once, by the
 - **Downsampling.** The existing `BatchDownsampler` runs all resolutions at once. Series with zero
   samples on day D (returned by the widened scan) are dropped.
 - **Handoff.** Scala iterates the downsampled vectors with the existing readers into direct buffers and
-  calls `appendSeries` (§13.2). Rust splits samples into windows, cuts row blocks, compresses, and
+  calls `appendSeries` (§13.2). Rust cuts row blocks, compresses, and
   writes one file per resolution to local disk.
 - **Upload.** Rust uploads with multipart, checksums and tags. Speculative execution is off for this
   stage.
@@ -981,7 +996,7 @@ speculative execution is off. This section covers reruns of a whole day.
 |---|---|---|
 | Inputs expired | `_ingestion_time_index` (3-day TTL) or raw retention gone: a rerun finds no or partial part keys | Input check and shrink guard |
 | Late data | Samples ingested after the first run | Committed, with a diff report |
-| Config drift | New window count, encoding set, vShard bits, hash version, Vortex version, shredding limits, guardrails, allow/block lists | Recorded settings reused |
+| Config drift | New encoding set, vShard bits, hash version, Vortex version, shredding limits, guardrails, allow/block lists | Recorded settings reused |
 | Concurrent runs | Two runs of the same day racing to swap `CURRENT` | Per-day lease, conditional swap |
 | Backfilled resolutions | A 1h file rolled up from the old 5m file goes stale if the rerun changes the day's data | Rolled-up resolutions regenerated or dropped at commit |
 | Byte-level nondeterminism | The Vortex compressor may pick encodings by sampling, so equal data can produce different bytes | Logical digests, not bytes (§12.6.3) |
@@ -1011,7 +1026,7 @@ byte-level choices:
 
 | Digest | Over |
 |---|---|
-| File `contentDigest` | Per row: `coloc_hash`, canonical label bytes, schema, `min_ts`, `max_ts`; then per row and window: `ts` values, each value list's raw `i64` / `f64` bytes, histogram buckets |
+| File `contentDigest` | Per row: `coloc_hash`, canonical label bytes, schema, `min_ts`, `max_ts`; then per row: `ts` values, each value list's raw `i64` / `f64` bytes, histogram buckets |
 | Day `contentDigest` | `(firstKey, lastKey, part, res, contentDigest)` in key order, without paths or generation |
 | Day `settingsDigest` | The day's recorded settings |
 | Day `inputDigest` | The day's part-key set and the raw chunk metadata read in stage 4: part key, chunk ID, row count |
@@ -1054,7 +1069,7 @@ metadata without the chunk bytes (V-O20).
 Placeholder. The design will be detailed in a later iteration (V-O24).
 
 **Goal.** Cut GETs for long-range queries. Daily files cost a leaf 2 GETs per day (one series slice
-and one sample window), so a 90-day query is 180 GETs per leaf and 5,760 per query (§23.3).
+and one sample range), so a 90-day query is 180 GETs per leaf and 5,760 per query (§23.3).
 Long ranges, not bytes, drive the cold-peak GET rate.
 
 **Sketch.** A compaction job rewrites the daily files of a closed period (a week or a month) into one
@@ -1062,12 +1077,11 @@ file set per period, S3 to S3, with no raw data:
 - **One file per resolution per period.** Each series appears once, with its labels stored once
   instead of once per day (subsumes V-O21), and cross-day alignment (§14.5) is done at write time
   instead of per query.
-- **Period-sized windows,** for example one window per week, so a leaf's slice for the whole period is
-  one byte range.
+- **One data section for the whole period,** so a leaf's slice for the period is one byte range.
 - **Same sort order, vShards and file layout,** so slicing, query sharding and the reader are
   unchanged.
 
-**Effect on GETs** (90-day 5m query, 2,000 series, 32 leaves, one window per compacted period):
+**Effect on GETs** (90-day 5m query, 2,000 series, 32 leaves, one data section per compacted file):
 
 | Layout | GETs per leaf | GETs per query |
 |---|---|---|
@@ -1077,17 +1091,17 @@ file set per period, S3 to S3, with no raw data:
 
 **Already in place.** Same sort order and vShards in every file, so compaction is a streaming merge of
 sorted daily files per workspace; self-contained files per resolution; manifests may reference files
-from other generations (§7.2 GC); per-file shredding and schemas; explicit window boundaries per file
+from other generations (§7.2 GC); per-file shredding and schemas; explicit time spans per file
 (§9.2); a reader
 that works in spans, not days (§14.5).
 
 **To work out later**
 - Which resolutions to compact: 5m (183-day TTL) and a future 1h; probably not 1m (30-day TTL).
-- Period and window size per resolution; over-read for short ranges inside a compacted period.
+- Period length per resolution; over-read for short ranges inside a compacted period.
 - Manifests: a period manifest that supersedes its days, with an atomic switch, recording its source
   days' generations so that a later rerun of one day makes the reader fall back to daily files until
   the period is recompacted.
-- Never compacting across a change in hash version, vShard bits, target schema or window config (§5.5).
+- Never compacting across a change in hash version, vShard bits or target schema (§5.5).
 - Retention: a compacted file expires with its last day, so expiry becomes coarser.
 - Interaction with range-aware fan-out (V-O7) and the segment cache: compaction writes new paths, so
   cached daily blocks go cold.
@@ -1106,7 +1120,7 @@ loaded as today.
 |---|---|
 | `filodb_ds_format` | Schemas, `SeriesOrdering`, `SeriesHashing` v1 with test vectors, manifest (`prost`), allowed-encoding sets |
 | `filodb_vortex_ext` | FiloDB extension types and custom encodings (histograms) |
-| `filodb_ds_writer` | File writer (series, count and sample sections), row blocks and segment-order strategy (§10), section spooling, upload, commit |
+| `filodb_ds_writer` | File writer (series and data sections), row blocks and segment-order strategy (§10), section spooling, upload, commit |
 | `filodb_ds_reader` | Manifest and footer caches, segment cache, S3 client, slice location, label filters, row-range scan, decode, the Arrow reader library |
 | `filodb_core` (existing) | JNI entry points for all of the above, next to Tantivy and SIMD |
 
@@ -1124,7 +1138,7 @@ sequenceDiagram
     S->>R: appendSeries(labels, schema, per-res columnar buffers)
   end
   S->>R: close()
-  R->>R: split windows, cut row blocks, compress, write local files
+  R->>R: cut row blocks, compress, write local files
   R->>S3: multipart upload
   R-->>S: per-file stats + footer bytes
 ```
@@ -1174,9 +1188,9 @@ Bridge rules:
 ### 13.4 Handing samples to the query engine (V-D9)
 
 `RawChunkSet` takes `Array[ByteBuffer]`, and `UnsafeUtils.BOLfromBuffer` reads direct buffers by
-address. For each series, span and window, the reader emits one chunk set:
+address. For each series and span, the reader emits one chunk set:
 - **`info`**: 28 bytes, synthesized: chunk ID from start time, row count, start and end times.
-- **`ts`**: a delta-delta const vector (`DeltaDeltaConstDataReader`) when the window is exactly regular,
+- **`ts`**: a delta-delta const vector (`DeltaDeltaConstDataReader`) when the span's timestamps are exactly regular,
   otherwise an uncompressed `long` vector (`VECTORTYPE_BINSIMPLE` / `SUBTYPE_PRIMITIVE_NOMASK`,
   `LongVectorDataReader64`).
 - **`f64` columns**: uncompressed `double` vectors (`DoubleVectorDataReader64`).
@@ -1253,7 +1267,7 @@ sequenceDiagram
   R->>R: G0-G1
   R->>R: series section: key index → zones, then metric, ns and vShard runs → slice
   R->>S3: segment misses (coalesced, parallel)
-  R->>R: label filters in slice, G2, G3 bound from footers (count section if needed), align days, G5, G4, G8
+  R->>R: label filters in slice, G2, G3 from sample counts, align days, G5, G4, G8
   R-->>Sh: labels + estimates + scan handle
   Sh-->>L: PartLookupResult(storeHandle)
   L->>Sh: scanPartitions
@@ -1307,14 +1321,14 @@ sequenceDiagram
 - **Concatenation.** Spans don't overlap in time, so a series' chunk sets are concatenated with no
   merge. One partition per (series, span) would produce duplicate range-vector keys and wrong window
   results at span boundaries such as midnight.
-- **Fetch.** A slice's row range maps, per touched window section, to row blocks and segments via
+- **Fetch.** A slice's row range maps, in the data section, to row blocks and segments via
   cached footers. `RangePlanner` merges ranges while
   `gap ≤ 1 MiB` and the merged range is ≤ 16 MiB. Misses go through the segment cache (§16).
 - **Burst protection:** retries with jittered backoff, adaptive (AIMD) concurrency per entropy prefix
   (the first 12 bits) on
   `503 SlowDown`, a per-pod GET rate limit, in-flight limits (256 requests / 2 GiB), optional hedged
   GETs.
-- **Parallelism.** IO: day and window fetches run concurrently (16 per leaf). CPU: decode runs on tokio
+- **Parallelism.** IO: day fetches run concurrently (16 per leaf). CPU: decode runs on tokio
   workers. Assembled series flow through `mapParallelUnordered(leaf-cpu-parallelism)` into
   `RawDataRangeVector` and the per-RV transformers. The implementation must confirm which transformers
   are per-RV and safe to parallelize.
@@ -1380,16 +1394,15 @@ query session close ──► release(handle)                 frees batch memory
    `ns` and `vShard` give `[rowFrom, rowTo)`. No hashing is needed.
 3. **Fetch and filter.** It fetches only those rows' segments for the columns it needs: filter labels,
    returned labels. These are usually segment cache hits. It then evaluates any remaining label filters
-   on dictionary values. The sample rows are the same `[rowFrom, rowTo)` in the file's window section
+   on dictionary values. The sample rows are the same `[rowFrom, rowTo)` in the file's data section
    (row alignment), so no position lookup is needed.
 4. **Check limits and align days.**
-   - G3: an upper bound from the footer's per-block sample counts for the touched window sections. Only
-     if that bound exceeds the limit does Rust read the count section for the slice (one small GET,
-     usually cached) and check the exact sum for the matched rows. G4 comes from footer segment sizes.
+   - G3: the exact sum of `dpCount` over the matched rows, already in the series slice. G4 comes from
+     footer segment sizes.
    - It aligns days by canonical label bytes, checking G5 as it goes, then checks G8.
    - On a failed limit it completes with a limit error, before any sample bytes are fetched.
 5. **Complete.** Rust keeps a **scan plan** in native memory: for each series, in sort order, its
-   `(span, row)` list, plus the window sections the query touches. It returns compact label bytes and
+   `(span, row)` list. It returns compact label bytes and
    estimates.
 
 **3. Back in Scala.** The shard rebuilds part keys with `RecordBuilder` from the returned labels,
@@ -1397,7 +1410,7 @@ builds `PartLookupResult` with `storeHandle` set to the native scan handle, and 
 `enforceLimits` policy to the estimates.
 
 **4. Read-ahead.** Once the scan plan exists, Rust starts fetching sample segments for the first series.
-It maps the slice's rows, per touched window section, to row blocks and byte ranges with the cached
+It maps the slice's rows, in the data section, to row blocks and byte ranges with the cached
 footers, coalesces them, and routes them
 through the segment cache. Read-ahead is bounded by `per-query-inflight-bytes`, so it stays a few
 batches ahead of the consumer.
@@ -1412,7 +1425,7 @@ batches ahead of the consumer.
   ```
   [batch header: nSeries]
   [per series: lookup index, nChunkSets]
-  [per chunk set (one per span × window): 28-byte info, vector offsets]
+  [per chunk set (one per span): 28-byte info, vector offsets]
   [vector bytes, each with a FiloDB wire header (§13.4)]
   ```
 - **Hand to the JVM.** Rust wraps the buffer with `NewDirectByteBuffer`. Scala slices it per vector into
@@ -1455,11 +1468,11 @@ batches ahead of the consumer.
   ┌──────────────────────────────────────────────────────────┐
   │ G0  plan: one workspace (V-D26);                         │  none (cached manifests and footers)
   │     days × files ≤ max-files-per-query;                  │
-  │     est. GETs (leaves × files × windows) ≤ max-gets      │
+  │     est. GETs (leaves × files × 2) ≤ max-gets        │
   │ G1  rows of matching zones × (vShard share) upper bound  │  none (key index in the tail)
   ├──────────────────────────────────────────────────────────┤
   │ G2  after label filter in slice: series > limit          │  series-file slice
-  │ G3  footer block counts (bound); count section if needed │  + count-section slice (rare)
+  │ G3  Σ samples of matched rows (series section)           │  same slice
   │ G5  distinct series while aligning days > limit          │  same slice
   │ G4  Σ segment bytes of row blocks touched + series bytes │  footers only
   │ G8  samples × requested columns × 8 B > decode budget    │  none
@@ -1487,7 +1500,7 @@ batches ahead of the consumer.
 | Tail packs | Footers of every file | Local disk (PVC) | Measured in V-S3 | `(day, generation)` |
 | Parsed footers | Layout trees, zone maps | Native LRU, bytes-bounded | 512 MiB | File path |
 | Segment cache, series pool | Series-section bytes, 1 MiB aligned segments | Local disk (NVMe preferred), SLRU | 50 GiB per pod | `(path, segment)` |
-| Segment cache, samples pool | Sample-section row blocks (whole block ranges per window section; fixed 128 KiB segments for oversized blocks) | Local disk (NVMe preferred), SLRU | 200 GiB per pod | `(path, section, block)` or `(path, segment)` |
+| Segment cache, samples pool | Data-section row blocks (whole block ranges per data section; fixed 128 KiB segments for oversized blocks) | Local disk (NVMe preferred), SLRU | 200 GiB per pod | `(path, section, block)` or `(path, segment)` |
 | In-flight table | Segments being fetched | Native memory | In-flight limits | `(path, segment)` |
 
 - **Immutable files** need no invalidation, TTL or consistency protocol. A new generation has new
@@ -1523,12 +1536,12 @@ batches ahead of the consumer.
   DuckDB query (exact function names to confirm):
   ```sql
   SELECT variant_get(labels, '$.job', 'VARCHAR') AS job,
-         unnest(w0.ts)                AS ts,
-         unnest(w0."ds-gauge".avg)    AS avg      -- DuckDB zips parallel unnests
+         unnest(data.ts)                AS ts,
+         unnest(data."ds-gauge".avg)    AS avg      -- DuckDB zips parallel unnests
   FROM read_vortex('…/g-…-f00017.5m.vortex')
-  WHERE metric = 'http_latency' AND w0."ds-gauge" IS NOT NULL;
+  WHERE metric = 'http_latency' AND data."ds-gauge" IS NOT NULL;
   ```
-  The reader library (below) hides windows and lists, and returns flat `(series, ts, values)` batches.
+  The reader library (below) hides lists, and returns flat `(series, ts, values)` batches.
 - **Histogram schemas** need `filodb_vortex_ext` loaded, or the canonical layout (V-O8).
 - **Shared reader library** (in `filodb_ds_reader`):
   - `listSplits(dataset, timeRange, ws/metric/ns filters)` → `(day, file, series row range)` splits
@@ -1550,7 +1563,7 @@ batches ahead of the consumer.
 - **Why Vortex (V-D1).**
   - Its random access works on compressed chunks.
   - Its lightweight encodings (ALP, FastLanes, FSST) suit timestamps, floats and labels.
-  - It has no row groups, so the series and sample sections are cut into row blocks independently.
+  - It has no row groups, so the series and data sections are cut into row blocks independently.
   - It is Arrow-native, has DataFusion and DuckDB integrations, and is governed under the Linux
     Foundation.
   - The trade-offs: it is younger than older columnar formats, the Java and C++ bindings are thinner
@@ -1558,8 +1571,8 @@ batches ahead of the consumer.
 - **Container stability.** Vortex promises that files written by 0.36.0 or later stay readable by later
   releases; library APIs may still change. The writer's Vortex version is pinned and recorded per day
   (V-D11). Upgrades roll out readers first, then writers.
-- **Evolution applies to new days only.** Readers support format versions N and N−1. Window counts,
-  row-block sizes, the allowed-encoding set, custom encoding versions, vShard bits, hash version and schemas
+- **Evolution applies to new days only.** Readers support format versions N and N−1. Row-block
+  sizes, the allowed-encoding set, custom encoding versions, vShard bits, hash version and schemas
   are recorded per day and mix within one query.
 - **Container neutrality.** The manifest, sort order, `SeriesHashing`, vShard semantics and row ranges
   don't depend on Vortex. `DayManifest.container` lets a future container coexist. Old days are read by
@@ -1647,10 +1660,6 @@ filodb.vortex-downsample {
     vshard-bits = 8                     # V-D14
     hash-version = 1                    # SeriesHashing version for new days
     hash-excluded-labels = ["le"]
-    windows {                           # per resolution; count must divide 24h (V-D16)
-      default { count = 1 }
-      # "5m" { count = 1 }
-    }
     encodings {                         # V-D3: allowed set for the Vortex compressor
       samples = ["alp", "alp-rd", "fastlanes.bitpacked", "fastlanes.for", "fastlanes.delta",
                  "fastlanes.rle", "runend", "sequence", "pco", "constant", "dict"]
@@ -1658,7 +1667,7 @@ filodb.vortex-downsample {
                  "fastlanes.for", "fastlanes.delta"]
       custom  = []                      # e.g. ["filodb.hist.v1"] (§11)
     }
-    sample-block-samples { min = 8192, max = 131072 }   # per window section (§10)
+    sample-block-samples { min = 8192, max = 131072 }   # per data section (§10)
     series-block-rows    { min = 4096, max = 65536 }
   }
   writer {
@@ -1733,8 +1742,8 @@ filodb.vortex-downsample {
 
 | # | Spike | Output |
 |---|---|---|
-| V-S2 | **Window-major, block-major segment order, vShard-aligned row blocks and window-section spooling** with a custom `LayoutStrategy` and segment sink; `List` columns read by row range without an extra round trip for offsets; stock readers still read the files | Go or no-go for V-D7 |
-| V-S3 | **Footer size** per day vs row-block sizes, shredded labels, windows and schemas per file; zone-map and key-index size; parse time; whether layout subtrees load lazily; `target-file-bytes` vs stage 4 runtime | Row-block and file-size defaults; per-pod metadata footprint |
+| V-S2 | **Section-major, block-major segment order, vShard-aligned row blocks and section spooling** with a custom `LayoutStrategy` and segment sink; `List` columns read by row range without an extra round trip for offsets; stock readers still read the files | Go or no-go for V-D7 |
+| V-S3 | **Footer size** per day vs row-block sizes, shredded labels and schemas per file; zone-map and key-index size; parse time; whether layout subtrees load lazily; `target-file-bytes` vs stage 4 runtime | Row-block and file-size defaults; per-pod metadata footprint |
 | V-S4 | **JNI handoff.** Lookup and scan through the bridge into `RawDataRangeVector`: CPU, GC and memory vs the Cassandra DS path | Confirms V-D9, or motivates Arrow readers in Scala |
 | V-S5 | **Label storage: shredded Variant vs map + promoted columns**, same promotion set, on one real production day. Include a workspace with many label names and a high-cardinality one. See §21.1. | Go or no-go for V-D23 |
 
@@ -1797,7 +1806,7 @@ single logical `labels` view in the reader library.
 | # | Open | Notes |
 |---|---|---|
 | V-O1 | Real capacity numbers: bytes per sample with Vortex encodings, footers and tail-pack size at 840–1,680 file sets per day, GETs and bytes per query class, objects. §23 is a first projection from a 50–100 TB baseline. | After V-S2, V-S3 and V-S5 |
-| V-O2 | ~~Window sections in one file per resolution, or day-major order?~~ | **Resolved:** 1 window per day by default (V-D16), which is day-major; finer windows remain a per-resolution option |
+| V-O2 | ~~Window sections in one file per resolution, or day-major order?~~ | **Resolved:** one data section per file, covering its span (V-D16); no sub-day windows |
 | V-O3 | ~~Per-resolution columns in the series file~~ | **Resolved:** each resolution has its own file and series section (V-D4) |
 | V-O4 | Engine support for reading shredded Variant and pushing filters into shredded fields: Vortex scan, DataFusion, DuckDB, Spark, Trino | Docs to review; affects interop, not the PromQL path |
 | V-O5 | Bloom-filter-like pruning for high-NDV labels | Investigate `vortex-index` and the `indexed` layout |
@@ -1814,19 +1823,19 @@ single logical `labels` view in the reader library.
 | V-O16 | AWS S3 vs S3-compatible stores (tag-filtered lifecycle rules, per-prefix limits and splitting, consistency, conditional writes `If-None-Match` / `If-Match` for the rerun lease and swap) | Assume AWS; verify. Without tag lifecycle, the retention job deletes manifest-listed files. |
 | V-O17 | Phase 1 partitions, shadow sample rate, exit-criteria thresholds | Agree before Phase 1 |
 | V-O18 | `QueryLogLabelPromotionProvider` inputs: where alert and dashboard queries are logged, origin tagging, retention of the label-usage table | Before F2 |
-| V-O19 | Series and sample section layouts, zone-map contents and placement in the tail, sparse key-index encoding (§8.5), membership filters, intra-vShard sort labels | Being designed separately |
+| V-O19 | Series and data section layouts, zone-map contents and placement in the tail, sparse key-index encoding (§8.5), membership filters, intra-vShard sort labels | Being designed separately |
 | V-O20 | Read raw chunk metadata (part key, chunk ID, row count) without chunk bytes, to compute `inputDigest` before stage 4 and skip unchanged reruns early | Optional optimization (§12.6.5) |
 | V-O21 | Labels repeated in every day's files (§23.2): store them once across several days via a compaction job | Subsumed by weekly or monthly compaction (V-O24) |
 | V-O22 | Sort order within a metric run: `(ns, vShard)` (current) or `(vShard, ns)` (§21.2, §21.3) | Decide from namespace sizes per metric and the query mix on a production day |
 | V-O23 | ~~Floor for small workspaces~~ | **Resolved:** with ~10 workspaces per cell, the partly filled file set per workspace adds about 10 file sets per day, under 1.5% (§21.2) |
-| V-O24 | Weekly or monthly compaction to cut GETs on long-range queries (§12.7): periods, windows, manifests, reruns, retention, cache effects | To be detailed in a later iteration |
-| V-O25 | Fetch a slice's series and sample ranges in one GET when metadata-only limits (G1, the G3 bound, G4) pass, halving cold GETs to about 2,880 per 90-day query; G2 and the exact G3 then run after sample bytes arrive (§10, §15) | Decide; measure how often the metadata bounds are loose |
+| V-O24 | Weekly or monthly compaction to cut GETs on long-range queries (§12.7): periods, manifests, reruns, retention, cache effects | To be detailed in a later iteration |
+| V-O25 | Fetch a slice's series and sample ranges in one GET when metadata-only limits (G1, the zone-map G3 bound, G4) pass, halving cold GETs to about 2,880 per 90-day query; G2 and the exact G3 then run after sample bytes arrive (§10, §15) | Decide; measure how often the metadata bounds are loose |
 
 ### Risks
 
 | # | Risk | Mitigation |
 |---|---|---|
-| V-R1 | Window-major, block-major segment order not achievable without forking Vortex | V-S2 first. Fallbacks: a file per window (more objects, same GETs), or accept more GETs per slice. |
+| V-R1 | Section-major, block-major segment order not achievable without forking Vortex | V-S2 first. Fallbacks: a file per section (more objects, same GETs), or accept more GETs per slice. |
 | V-R2 | Vortex API churn | Pin versions; keep Vortex behind `filodb_ds_writer` and `filodb_ds_reader` |
 | V-R3 | Decoded handoff raises JVM-side memory and CPU | G8; V-S4; Arrow readers or Rust range functions later |
 | V-R4 | Custom histogram encodings reduce interop | V-O8 |
@@ -1850,10 +1859,10 @@ What each major choice buys and what it costs. Items marked with an open are to 
 - **Cross-namespace GETs.** vShard comes after namespace, so a leaf's rows are a separate piece inside each
   namespace's part of the run, separated by the other leaves' rows (about (N−1)/N of each piece). Reads
   within `coalesce-max-gap` (1 MiB) merge into one GET. At the §23.2 baseline of about 3.75–7.5 KB per
-  series per (24h) window at 5m, the gap stays under 1 MiB only while a namespace has fewer than about
+  series per day at 5m, the gap stays under 1 MiB only while a namespace has fewer than about
   150–300 series in that metric. So a metric spread over many namespaces larger than that costs about
-  one GET per namespace per window per leaf, which is common at this data size. With 10–20 namespaces
-  per workspace, that is bounded at 10–20 GETs per window per leaf instead of 1.
+  one GET per namespace per day per leaf, which is common at this data size. With 10–20 namespaces
+  per workspace, that is bounded at 10–20 sample GETs per leaf per day instead of 1.
 - **The alternative,** `(ws, metric, vShard, ns, labels)`, gives cross-namespace leaves one contiguous
   range per metric, but makes single-namespace queries filter `ns` inside every vShard. The choice depends
   on namespace sizes per metric and the query mix (V-O22).
@@ -1907,8 +1916,8 @@ What each major choice buys and what it costs. Items marked with an open are to 
 
 | | A: `(ws, vShard, metric, ns, labels)` | B: `(ws, metric, vShard, ns, labels)` | C: `(ws, metric, ns, vShard, labels)` (current) |
 |---|---|---|---|
-| Q1 one namespace (common) | ✕ 8 GETs per window | ~ 1 GET, reads every namespace's share | ✓ 1 GET, exact |
-| Q2 all namespaces | ✕ 8 GETs per window | ✓ 1 GET, exact | ~ 1 GET per large namespace |
+| Q1 one namespace (common) | ✕ 8 GETs per day | ~ 1 GET, reads every namespace's share | ✓ 1 GET, exact |
+| Q2 all namespaces | ✕ 8 GETs per day | ✓ 1 GET, exact | ~ 1 GET per large namespace |
 | Q3 several metrics, one namespace | ✓ metrics share GETs | ~ 1 slice per metric | ~ 1 slice per metric |
 | Compression | ✕ metric split 256 ways | ~ metric kept together | ✓ metric and namespace kept together |
 | Row blocks and footers | ✕ tiny blocks or whole-block over-read | ✓ full blocks, smallest footers | ~ tiny (ns, vShard) runs merged |
@@ -1950,7 +1959,7 @@ flowchart LR
 - **F5 – Planner**: single-workspace enforcement before shard-key regex expansion (V-D26), DS `num-shards`, `vShardRange` on leaves (proto), target-schema routing with split
   and stitch at change points, `latestDownsampleTimestampFn`, an audit for assumptions that DS and raw
   shard counts are equal, per-partition `downsample-store`, shadow subtree execution.
-- **F6 – Load tests and vetting**, including the burst gate with a cold cache. Tune N, windows, row-block
+- **F6 – Load tests and vetting**, including the burst gate with a cold cache. Tune N, row-block
   sizes, coalescing and cache pool sizes.
 - **F7 – Histograms and interop**: §11; then the DataFusion, Spark, Trino and Flink connectors and
   Arrow Flight.
@@ -1998,7 +2007,6 @@ below keep only the derivations and findings the figure doesn't show.*
 | Retention | 5m: 183 days; 1m: 30 days | §7.2 |
 | Peak query load | **10 QPS** of dashboard queries, each over **3 months (90 days)** | Given |
 | Pods and query shards | 32 pods, N = 32, so 32 leaves per query (full fan-out, V-D15) | Given, V-D14 |
-| Windows per day | 1 (24h) | V-D16 |
 | Matched series per dashboard query | **2,000** (one metric in one namespace); sensitivity at 20,000 | Assumption |
 | Workspaces and namespaces | ~10 workspaces per cell, 10–20 namespaces each (100–200 per cell; ≈ 200k–400k series per namespace on average) | Current estimate |
 | File sets per day | ~840–1,680 (≈ 0.9–1.8 TB per day ÷ 1 GiB `target-file-bytes`) | Derived, §7.1 |
@@ -2018,7 +2026,7 @@ weight units = 183 days × 1 (5m) + 30 days × 5 (1m) = 183 + 150 = 333
 5m day       ≈ 150–300 GB    → 183 days ≈ 27.5–55 TB
 1m day       ≈ 0.75–1.5 TB   →  30 days ≈ 22.5–45 TB     (sum ≈ 50–100 TB ✓)
 
-per series per day (5m) = 150–300 GB / 40M ≈ 3.75–7.5 KB   (one 24h window)
+per series per day (5m) = 150–300 GB / 40M ≈ 3.75–7.5 KB
 per series per day (1m) = 0.75–1.5 TB / 40M ≈ 19–38 KB
 ```
 
@@ -2051,14 +2059,14 @@ per-pod share           = 50–101 TB / 32               ≈ 1.6–3.2 TB    ≫
 90 days of 5m, per pod  = 27.5–55 TB × 90/183 / 32     ≈ 0.42–0.85 TB
 ```
 
-Even a 90-day window of 5m data across all series is 2–3× the cache. Hit rates therefore depend on how
+Even 90 days of 5m data across all series is 2–3× the cache. Hit rates therefore depend on how
 much dashboards overlap; repeated dashboards and recent days stay cached, ad-hoc long ranges go to S3.
 The cache size is worth revisiting with real query logs.
 
 ### 23.3 Per-query cost (90 days, 5m, 2,000 series, 32 leaves)
 
 ```
-GETs per leaf per day  = 1 (series slice) + 1 (the day's window) = 2   (+2 if the slice straddles a cut)
+GETs per leaf per day  = 1 (series slice) + 1 (the day's samples) = 2   (+2 if the slice straddles a cut)
 cold GETs per query    = 32 leaves × 90 days × 2               = 5,760
 sample bytes per query = 2,000 × 90 × 3.75–7.5 KB              ≈ 0.68–1.35 GB   (+ 5–27 MB of series bytes)
 bytes per leaf         ≈ 21–43 MB, so ≈ 235–475 KB per sample GET
@@ -2110,7 +2118,7 @@ cache. Metadata (manifests, tail packs, footers) is always on local disk.
   objects). To be measured in staging.
 - A **round** is a batch of up to 64 parallel GETs from one leaf. It finishes with its slowest GET, about
   p98 of a single GET: **≈ 100–150 ms**.
-- Per leaf: 90 series-slice GETs, then 90 sample GETs (one window × 90 days). The series slices must be
+- Per leaf: 90 series-slice GETs, then 90 sample GETs (one per day). The series slices must be
   read first, because the limit checks run before any sample IO (§15).
 
 **At low load** (breakdown in the figure). Series slices take 90 GETs ÷ 64 in flight = 2 rounds
