@@ -151,7 +151,7 @@ flowchart LR
 | V-D13 | Sort key `(ws, metric, ns, vShard, canonicalLabels)`; `vShard = colocHash >>> (64 − B)`. Metric precedes namespace because `_ns_` is optional in cross-namespace queries (§5.3). | Proposed |
 | V-D14 | **N = 32** query shards, **B = 8** vShard bits (up to 256 query shards without a rewrite) | Proposed |
 | V-D15 | **Full fan-out**: every query goes to all N query shards; target-schema queries go to one | Proposed |
-| V-D16 | **3 windows per day (8h)** by default, configurable per resolution (any divisor of 24h) | Proposed |
+| V-D16 | **1 window per day (24h)** by default, configurable per resolution (any divisor of 24h); finer windows cost a GET each for little pruning benefit on long ranges | Proposed |
 | V-D17 | Job runs **once a day**; atomic per-day commit through a `CURRENT` pointer | Proposed |
 | V-D18 | **Files per workspace, cut by size within it.** Every file belongs to one workspace. Within a workspace, the sorted run is split into file sets of about `target-file-bytes`, preferring metric boundaries, then (metric, ns), then vShard boundaries. Files span namespaces; there are no per-namespace files. Zones with min/max statistics and a sparse sort-key index prune within a file (§8.5). One bucket per region. | Proposed |
 | V-D19 | **Metadata queries return empty** on this store in v1 | Proposed |
@@ -725,12 +725,12 @@ sample file  <file>.samples.<res>.vortex            row count = series file row 
 ### 9.2 Time windows (V-D16)
 
 Windows are configured per resolution: `windowDuration = 24h / windowCount`, and the count must divide
-24h. The default is 3 windows of 8h.
+24h. The default is 1 window of 24h.
 
 | Window count | Pros | Cons |
 |---|---|---|
-| 1 | 1 GET per slice per day | Short-range queries over-read up to 24× |
-| **3 (default)** | Short-range queries read at most ⅓ of a day per edge | A full-day read is 3 GETs per leaf |
+| **1 (default)** | 1 sample GET per slice per day; smallest footers | A query shorter than a day reads the whole day's samples for its series (up to 24× for a 1h range) |
+| 3 (8h) | Short ranges read at most ⅓ of a day per edge | 3 sample GETs per leaf per day, for little benefit: the downsample store mostly serves long ranges |
 | 4–24 | Finer pruning | More GETs and larger footers for long ranges |
 
 - **Explicit window boundaries.** The writer derives windows from this config, but records each sample
@@ -739,8 +739,8 @@ Windows are configured per resolution: `windowDuration = 24h / windowCount`, and
   month (compaction, §12.7) needs no format change. Window field names are generated; readers never
   hard-code a count.
 - A count change is config-only and applies to new days; days with different counts mix in one query.
-- If long-range GET cost dominates, set the coarse resolution to 1 window. Long-range queries use it
-  anyway.
+- If short-range queries on this store become common, a finer window count can be set per resolution
+  for new days.
 
 ### 9.3 Encodings
 
@@ -762,7 +762,7 @@ compressor picks per row block, restricted to the allowed set.
 | Column | Data shape | Preferred | Alternatives |
 |---|---|---|---|
 | List offsets | Monotone; steps ≈ samples per series per window | FastLanes delta → FoR → bit-packing | — |
-| Count section `n_w<k>` | Mostly equal per metric (e.g. 96 at 5m for 8h) | RLE / Constant / bit-packing | — |
+| Count section `n_w<k>` | Mostly equal per metric (e.g. 288 at 5m for 24h) | RLE / Constant / bit-packing | — |
 | Struct validity (other schemas) | Long runs of null | Run-end / Constant | — |
 | `ts` children | Regular steps (60 000 or 300 000 ms) within each list, with occasional gaps or extra points from period markers; restarts at each list | Sequence or piecewise sequence (V-O6); FastLanes delta → FoR → bit-packing | Pco (delta order 2) |
 | `min`, `max`, `sum`, `avg`, `last` (gauges) | Decimal-ish floats | ALP, cascading to FoR / bit-packing / RLE on the integer part | ALP-RD (non-decimal), Pco |
@@ -786,7 +786,7 @@ compressor picks per row block, restricted to the allowed set.
 ![File anatomy: a series file and row-aligned sample files, and the window-major, block-major byte order](images/file-anatomy.svg)
 
 *A leaf's slice is the same rows in every file of a file set, and window-major, block-major order makes
-it one byte range, so one GET, per window.*
+it one byte range, so one GET, per window; with the default single 24h window, one sample GET per day.*
 
 Terms: a **row block** is a contiguous range of rows that the writer compresses together (a Vortex
 chunk). Each column of a block is stored as one or more **segments**, the unit Vortex reads. "Chunk"
@@ -1055,8 +1055,8 @@ metadata without the chunk bytes (V-O20).
 
 Placeholder. The design will be detailed in a later iteration (V-O24).
 
-**Goal.** Cut GETs for long-range queries. Daily files cost a leaf about 4 GETs per day (one series
-slice and one per window), so a 90-day query is about 360 GETs per leaf and 11,520 per query (§23.3).
+**Goal.** Cut GETs for long-range queries. Daily files cost a leaf 2 GETs per day (one series slice
+and one sample window), so a 90-day query is 180 GETs per leaf and 5,760 per query (§23.3).
 Long ranges, not bytes, drive the cold-peak GET rate.
 
 **Sketch.** A compaction job rewrites the daily files of a closed period (a week or a month) into one
@@ -1072,7 +1072,7 @@ file set per period, S3 to S3, with no raw data:
 
 | Layout | GETs per leaf | GETs per query |
 |---|---|---|
-| Daily files (today) | 90 days × 4 = 360 | 11,520 |
+| Daily files (today) | 90 days × 2 = 180 | 5,760 |
 | Weekly compaction | ~13 weeks × 2 ≈ 26 | ≈ 830 |
 | Monthly compaction | ~4 months × 2 ≈ 8 | ≈ 260 |
 
@@ -1269,8 +1269,7 @@ sequenceDiagram
 
 ![Read path from a PromQL query to the bytes it fetches](images/read-path.svg)
 
-*Steps 1–4 use only cached metadata; a leaf typically pays 1 series GET and up to 3 sample GETs per
-day. The numbered list below is the detailed version.*
+*Steps 1–4 use only cached metadata; a leaf typically pays 1 series GET and 1 sample GET per day. The numbered list below is the detailed version.*
 
 1. **Workspace.** `_ws_` Equals: binary search on `wsSections`. An In or regex is resolved against the
    sections and allowed only if it matches one workspace. No `_ws_` filter, or more than one match: the
@@ -1650,7 +1649,7 @@ filodb.vortex-downsample {
     hash-version = 1                    # SeriesHashing version for new days
     hash-excluded-labels = ["le"]
     windows {                           # per resolution; count must divide 24h (V-D16)
-      default { count = 3 }
+      default { count = 1 }
       # "5m" { count = 1 }
     }
     encodings {                         # V-D3: allowed set for the Vortex compressor
@@ -1799,7 +1798,7 @@ single logical `labels` view in the reader library.
 | # | Open | Notes |
 |---|---|---|
 | V-O1 | Real capacity numbers: bytes per sample with Vortex encodings, footers and tail-pack size at 840–1,680 file sets per day, GETs and bytes per query class, objects. §23 is a first projection from a 50–100 TB baseline. | After V-S2, V-S3 and V-S5 |
-| V-O2 | Window sections in one file per resolution (V-D5), or day-major order (all windows of a block together)? | Day-major: 1 GET per slice per day for long ranges, but short ranges read the whole day. Decide with real query-range mix. |
+| V-O2 | ~~Window sections in one file per resolution, or day-major order?~~ | **Resolved:** 1 window per day by default (V-D16), which is day-major; finer windows remain a per-resolution option |
 | V-O3 | ~~Per-resolution columns in the series file~~ | **Resolved by row alignment (V-D6):** the series file holds nothing per resolution |
 | V-O4 | Engine support for reading shredded Variant and pushing filters into shredded fields: Vortex scan, DataFusion, DuckDB, Spark, Trino | Docs to review; affects interop, not the PromQL path |
 | V-O5 | Bloom-filter-like pruning for high-NDV labels | Investigate `vortex-index` and the `indexed` layout |
@@ -1850,9 +1849,9 @@ What each major choice buys and what it costs. Items marked with an open are to 
 
 - **Cross-namespace GETs.** vShard comes after namespace, so a leaf's rows are a separate piece inside each
   namespace's part of the run, separated by the other leaves' rows (about (N−1)/N of each piece). Reads
-  within `coalesce-max-gap` (1 MiB) merge into one GET. At the §23.2 baseline of about 1.25–2.5 KB per
-  series per window at 5m, the gap stays under 1 MiB only while a namespace has fewer than about
-  400–800 series in that metric. So a metric spread over many namespaces larger than that costs about
+  within `coalesce-max-gap` (1 MiB) merge into one GET. At the §23.2 baseline of about 3.75–7.5 KB per
+  series per (24h) window at 5m, the gap stays under 1 MiB only while a namespace has fewer than about
+  150–300 series in that metric. So a metric spread over many namespaces larger than that costs about
   one GET per namespace per window per leaf, which is common at this data size. With 10–20 namespaces
   per workspace, that is bounded at 10–20 GETs per window per leaf instead of 1.
 - **The alternative,** `(ws, metric, vShard, ns, labels)`, gives cross-namespace leaves one contiguous
@@ -1882,7 +1881,7 @@ What each major choice buys and what it costs. Items marked with an open are to 
 | Gains | Costs |
 |---|---|
 | No per-series offsets; each resolution has its own TTL; adding a resolution leaves series files untouched | Labels are rewritten every day, though at 50–100 TB series files are under 1% of sample bytes (§23.2, V-O21) |
-| Simple atomic commit and expiry per day | A long query touches days × files: cold queries are GET-bound, about 11.5k GETs for a 90-day dashboard (§23.3) |
+| Simple atomic commit and expiry per day | A long query touches days × files: cold queries are GET-bound, about 5.8k GETs for a 90-day dashboard (§23.3) |
 | | Rewriting a day's series file means regenerating every resolution for that day (§12.6) |
 | | Freshness is about D+1, 4–6h (§12.5) |
 
@@ -1999,7 +1998,7 @@ below keep only the derivations and findings the figure doesn't show.*
 | Retention | 5m: 183 days; 1m: 30 days | §7.2 |
 | Peak query load | **10 QPS** of dashboard queries, each over **3 months (90 days)** | Given |
 | Pods and query shards | 32 pods, N = 32, so 32 leaves per query (full fan-out, V-D15) | Given, V-D14 |
-| Windows per day | 3 (8h) | V-D16 |
+| Windows per day | 1 (24h) | V-D16 |
 | Matched series per dashboard query | **2,000** (one metric in one namespace); sensitivity at 20,000 | Assumption |
 | Workspaces and namespaces | ~10 workspaces per cell, 10–20 namespaces each (100–200 per cell; ≈ 200k–400k series per namespace on average) | Current estimate |
 | File sets per day | ~840–1,680 (≈ 0.9–1.8 TB per day ÷ 1 GiB `target-file-bytes`) | Derived, §7.1 |
@@ -2019,7 +2018,7 @@ weight units = 183 days × 1 (5m) + 30 days × 5 (1m) = 183 + 150 = 333
 5m day       ≈ 150–300 GB    → 183 days ≈ 27.5–55 TB
 1m day       ≈ 0.75–1.5 TB   →  30 days ≈ 22.5–45 TB     (sum ≈ 50–100 TB ✓)
 
-per series per day (5m) = 150–300 GB / 40M ≈ 3.75–7.5 KB   (≈ 1.25–2.5 KB per 8h window)
+per series per day (5m) = 150–300 GB / 40M ≈ 3.75–7.5 KB   (one 24h window)
 per series per day (1m) = 0.75–1.5 TB / 40M ≈ 19–38 KB
 ```
 
@@ -2058,17 +2057,17 @@ The cache size is worth revisiting with real query logs.
 ### 23.3 Per-query cost (90 days, 5m, 2,000 series, 32 leaves)
 
 ```
-GETs per leaf per day  = 1 (series slice) + 3 (one per window) = 4   (+4 if the slice straddles a cut)
-cold GETs per query    = 32 leaves × 90 days × 4               = 11,520
+GETs per leaf per day  = 1 (series slice) + 1 (the day's window) = 2   (+2 if the slice straddles a cut)
+cold GETs per query    = 32 leaves × 90 days × 2               = 5,760
 sample bytes per query = 2,000 × 90 × 3.75–7.5 KB              ≈ 0.68–1.35 GB   (+ 5–27 MB of series bytes)
-bytes per leaf         ≈ 21–43 MB, so ≈ 80–160 KB per sample GET
+bytes per leaf         ≈ 21–43 MB, so ≈ 235–475 KB per sample GET
 decoded per leaf       = 1.62M samples × 16 B                  ≈ 26 MB   (within G8)
 ```
 
-**Finding: queries are both GET- and bytes-heavy.** At about 80–160 KB per sample GET, request latency
-still dominates each GET, but bytes now matter for bandwidth at peak (§23.4). The GET levers in the
-figure still apply: range-aware fan-out (V-O7) with 4 leaves gives `4 × 90 × 4 = 1,440` GETs per query
-(8× fewer); 1 window at 5m gives `32 × 90 × 2 = 5,760` (2× fewer). Neither reduces bytes.
+**Finding: queries are both GET- and bytes-heavy.** At about 235–475 KB per sample GET, request
+latency still dominates each GET, but bytes matter for bandwidth at peak (§23.4). The GET levers in the
+figure: range-aware fan-out (V-O7) with 4 leaves gives `4 × 90 × 2 = 720` GETs per query (8× fewer);
+weekly compaction about 830 and monthly about 260 (§12.7). Fan-out doesn't reduce bytes.
 
 ### 23.4 Peak throughput: 10 QPS of 90-day dashboards
 
@@ -2076,22 +2075,22 @@ figure still apply: range-aware fan-out (V-O7) with 4 leaves gives `4 × 90 × 4
 commit):
 
 ```
-cell-wide GET rate   = 10 QPS × 11,520     = 115,200 GET/s, 3,600 per pod (budget ~4,000, §20)
-S3 GET cost at peak  ≈ $166 per hour
+cell-wide GET rate   = 10 QPS × 5,760      = 57,600 GET/s, 1,800 per pod (budget ~4,000, §20)
+S3 GET cost at peak  ≈ $83 per hour
 bytes                = 10 × 0.68–1.38 GB  ≈ 6.8–13.8 GB/s cell-wide, ≈ 210–430 MB/s per pod (1.7–3.5 Gbit/s)
 in-flight GETs/pod   = 10 queries × 64     = 640 → capped at 256 (§14.5), adds latency
 native decode memory = 10 queries × 26 MB  ≈ 260 MB per pod
 ```
 
 **S3 prefixes.** At about 5,500 GET/s per partitioned prefix, a cold peak needs at least
-`115,200 / 5,500 ≈ 21` prefix partitions. The hashed layout spreads keys over 4,096 12-bit prefixes
+`57,600 / 5,500 ≈ 11` prefix partitions. The hashed layout spreads keys over 4,096 12-bit prefixes
 (§7.1), but S3 splits prefixes only after 30–60 minutes of sustained load. A first cold peak can
 therefore see `503 SlowDown`, absorbed by AIMD backoff (§14.5). For new partitions, ask AWS to
 pre-partition the bucket prefix.
 
 **With the cache** (scenarios in the figure). A dashboard loaded by many users pays the cold GETs once,
 because in-flight fetches are shared, and then ≈ 0. A query whose range is otherwise cached pays only for
-the newly committed day: `32 × 1 × 4 = 128` GETs.
+the newly committed day: `32 × 1 × 2 = 64` GETs.
 
 **Sensitivity: 20,000 series per query.** GET counts are unchanged, because blocks hold whole slices
 up to `max-block-samples`. Bytes and samples scale 10×: about 6.8–13.8 GB per query and 210–430 MB per
@@ -2110,21 +2109,22 @@ cache. Metadata (manifests, tail packs, footers) is always on local disk.
   objects). To be measured in staging.
 - A **round** is a batch of up to 64 parallel GETs from one leaf. It finishes with its slowest GET, about
   p98 of a single GET: **≈ 100–150 ms**.
-- Per leaf: 90 series-slice GETs, then 270 sample GETs (3 windows × 90 days). The series slices must be
+- Per leaf: 90 series-slice GETs, then 90 sample GETs (one window × 90 days). The series slices must be
   read first, because the limit checks run before any sample IO (§15).
 
 **At low load** (breakdown in the figure). Series slices take 90 GETs ÷ 64 in flight = 2 rounds
-(200–300 ms); sample blocks take 270 GETs ÷ 64 = 5 rounds (500–750 ms); planning, lookup CPU, decode
-(overlapped with IO) and the root merge add tens of milliseconds. Per leaf ≈ 0.75–1.15 s; the query,
-as the slowest of 32 leaves, ≈ 0.8–1.3 s p50 and 2–3 s p99.
+(200–300 ms); sample blocks take 90 GETs ÷ 64 = 2 rounds of larger GETs (about 235–475 KB each,
+220–320 ms); planning, lookup CPU, decode (overlapped with IO) and the root merge add tens of
+milliseconds. Per leaf ≈ 0.45–0.7 s; the query, as the slowest of 32 leaves, ≈ 0.5–0.8 s p50 and
+1.5–2 s p99.
 
-**At the 10 QPS peak.** Each pod serves about 10 concurrent queries × 360 GETs. That is 3,600 GET/s
-against a budget of about 4,000 GET/s and 256 requests in flight, so pods run at about 85–90% of their
-S3 capacity, while pulling about 210–430 MB/s. Queueing raises latency by about 1.5–3×: **≈ 2–4 s
-p50**, more if the pod's network bandwidth is shared with other work. On a new bucket, the first cold
+**At the 10 QPS peak.** Each pod serves about 10 concurrent queries × 180 GETs. That is 1,800 GET/s
+against a budget of about 4,000 GET/s and 256 requests in flight, so pods run at about 45% of their GET
+capacity, while pulling about 210–430 MB/s. Bandwidth rather than request count now drives queueing:
+**≈ 1–2 s p50**, more if the pod's network is shared with other work. On a new bucket, the first cold
 peak can add `503 SlowDown` retries until S3 splits the hashed prefixes, which takes 30–60 minutes.
 
-**Warm** (a repeated dashboard, its slices cached). 360 local NVMe reads at 0.1–1 ms plus CPU:
+**Warm** (a repeated dashboard, its slices cached). 180 local NVMe reads at 0.1–1 ms plus CPU:
 **≈ 0.1–0.2 s**.
 
 **Target.** A cold latency of a few seconds is acceptable for historical time ranges for now.
@@ -2134,10 +2134,9 @@ peak can add `503 SlowDown` retries until S3 splits the hashed prefixes, which t
 - **Fetching samples during the lookup**, when metadata-only limit checks already pass, overlaps the
   two phases.
 - **More GETs in flight per leaf** cuts rounds at low load.
-- **1 window per day at 5m** halves the sample GETs.
 - **Fewer leaves for small queries** (V-O7) keeps per-leaf latency about the same, but cuts per-pod load
   about 8×, so peak latency stays near low-load latency.
-- **Weekly or monthly compaction** (§12.7, V-O24) cuts a 90-day query from 360 GETs per leaf to about
+- **Weekly or monthly compaction** (§12.7, V-O24) cuts a 90-day query from 180 GETs per leaf to about
   26 (weekly) or 8 (monthly).
 
 ### 23.6 Takeaways
@@ -2146,11 +2145,11 @@ peak can add `503 SlowDown` retries until S3 splits the hashed prefixes, which t
    under 1% of it.
 2. **The segment cache holds a working set, not the partition**: each pod is responsible for 1.6–3.2 TB
    against a 250 GiB cache, so hit rates depend on dashboard overlap and need measuring.
-3. **The cold peak is GET- and bandwidth-heavy**: 115k GET/s cell-wide, 3.6k per pod (close to the pod
+3. **The cold peak is bandwidth-heavy**: 57.6k GET/s cell-wide, 1.8k per pod (about 45% of the pod
    budget), and 6.8–13.8 GB/s of reads. Range-aware fan-out (V-O7) cuts GETs and should move into v1
    for small queries; bytes need the cache or a coarser resolution.
-4. **Cold latency is about 1 s at low load and 2–4 s at peak** (§23.5), which is acceptable for
-   historical ranges.
+4. **Cold latency is about 0.5–0.8 s at low load and 1–2 s at peak** (§23.5), which is acceptable
+   for historical ranges.
 5. **Large queries are memory-bound**: G8 and per-pod native budgets need sizing for 20k-series,
    90-day dashboards.
 6. **Bytes per sample with Vortex encodings** still need measuring before these numbers are used for
