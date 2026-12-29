@@ -109,7 +109,7 @@ flowchart LR
 | REQ-4 | **Readable by Spark, Trino, Flink** and similar engines through thin connectors | Each connector adapts the shared reader library; no format logic in connectors | §17 |
 | REQ-5 | **10 concurrent PromQL queries for one workspace** (large dashboards) | Ten concurrent large-dashboard queries meet the latency SLO, cold and warm | Burst gate (§19); per-pod limits (§14.5); segment cache (§16) |
 | REQ-6 | **Few object-store GETs per cold query** | Cold GETs per query class tracked against a target | vShard slices (§5), row alignment, vShard-aligned row blocks and window/block-major segments (§10), coalescing (§14.5) |
-| REQ-7 | **PUT volume within budget** | PUTs per day per cell modelled | Daily job, a few thousand objects per day per cell (§7.1) |
+| REQ-7 | **PUT volume within budget** | PUTs per day per cell modelled | Daily job, about 2.5k–5k objects per day per cell (§7.1) |
 | REQ-8 | **Low-latency distributed execution**: cacheable metadata, minimal irrelevant IO, parallel fetch | Latency SLOs per query class | Manifests and tail packs (§7.3), slices (§5.3), segment cache (§16) |
 | REQ-9 | **Time-bucketed**, so expired data is a cheap delete | Expiry needs no rewrite and no full-bucket listing | Per-day manifests, per-resolution files, tag-based lifecycle rules (§7.2) |
 | REQ-10 | **No rigid schema**: any label set is stored | No series is dropped for label shape alone | `labels` as a shredded Variant (§8.2) |
@@ -421,11 +421,11 @@ s3://filodb-ds-<cell>-<region>/<root>/<dataset>/            (one bucket per regi
   The writer emits each window's segments as a contiguous section (§10), so window pruning is range
   pruning and GETs per leaf are one per window touched. It also cuts per-file fixed costs: one footer
   per resolution file instead of one per window and schema.
-- **Object count.** With `target-file-bytes = 256 MiB` per file set (series plus all resolutions) and
-  about 21–26 GB per day (§23.2), size cuts give about 80–100 file sets per day per cell, plus about one
-  partly filled file set per workspace. With 50–100 workspaces that is about 150 file sets per day:
-  about 450 objects per day and about 60k at 183 days, as 1m files expire after 30 days. PUT cost is
-  negligible.
+- **Object count.** With `target-file-bytes = 1 GiB` per file set (series plus all resolutions) and
+  about 0.9–1.8 TB written per day (§23.2), size cuts give about 840–1,680 file sets per day per cell
+  (about 84–168 per workspace across ~10 workspaces), each holding about 24k–48k series: about
+  2.5k–5k objects per day and about 0.33–0.66M at 183 days, as 1m files expire after 30 days. PUT cost
+  is negligible.
 - **Object tags** on every data file: `kind` (`series` or `samples`), `res` (sample files), `day`,
   `generation`. They drive lifecycle expiry (§7.2).
 
@@ -520,7 +520,7 @@ message RerunInfo { string reason = 1; bool forced = 2; string rewriteFormat = 3
   share the same run. Typically one or two files match per (ws, metric). `WsSection` offsets allow
   ws-only range reads of the tail pack.
 - **`NsInfo`** carries per-namespace statistics (for G1, range-aware fan-out V-O7 and operators) and
-  the target schema; it is a few thousand entries per day.
+  the target schema; with ~10 workspaces of 10–20 namespaces each, it is 100–200 entries per day.
 - **Tails** are Vortex footers. The writer records each file's footer offset and length and copies the
   bytes into the tail pack, so a pod opens any file with no extra GET.
 
@@ -921,8 +921,7 @@ Only part keys (~0.2–1 KB each) are shuffled. Raw chunks are read once, by the
   total and deterministic, has no secondary sort labels, and is stable across days as long as
   `colocHash` is.
 - **Writer parallelism.** Each file set is written by one task, so the number of file sets per day is
-  also stage 4's parallelism (about 150 at the default target, §7.1); small workspaces make short
-  tasks. If stage 4 is too slow, lower `target-file-bytes`: more, smaller files, the same total blocks
+  also stage 4's parallelism (about 840–1,680 tasks per day at the default target, §7.1). If stage 4 is too slow, lower `target-file-bytes`: more, smaller files, the same total blocks
   and footer bytes.
 
 ### 12.3 Stage 4: read, downsample, write
@@ -1613,9 +1612,9 @@ filodb.vortex-downsample {
   }
   writer {
     job-start-delay = 3h
-    target-file-bytes = 256 MiB         # per file set: series + all resolutions (V-D18, §12.2)
+    target-file-bytes = 1 GiB           # per file set: series + all resolutions (V-D18, §12.2)
     cut-slack = 0.2                     # within a ws: look for a metric / ns boundary within ±20% of the target
-    max-file-bytes = 512 MiB            # hard cap; spill to a new part at a vShard boundary (§12.4)
+    max-file-bytes = 2 GiB              # hard cap; spill to a new part at a vShard boundary (§12.4)
     max-series-per-file = 2000000
     labels {
       storage = "variant"               # variant (V-D23) | map (fallback, decided by V-S5)
@@ -1746,7 +1745,7 @@ single logical `labels` view in the reader library.
 
 | # | Open | Notes |
 |---|---|---|
-| V-O1 | Real capacity numbers: bytes per sample, footers, GETs per query class, objects. §23 is a first projection; reconcile its 1 TiB baseline with bytes per sample (§23.2). | After V-S2, V-S3 and V-S5 |
+| V-O1 | Real capacity numbers: bytes per sample with Vortex encodings, footers and tail-pack size at 840–1,680 file sets per day, GETs and bytes per query class, objects. §23 is a first projection from a 50–100 TB baseline. | After V-S2, V-S3 and V-S5 |
 | V-O2 | Window sections in one file per resolution (V-D5), or day-major order (all windows of a block together)? | Day-major: 1 GET per slice per day for long ranges, but short ranges read the whole day. Decide with real query-range mix. |
 | V-O3 | ~~Per-resolution columns in the series file~~ | **Resolved by row alignment (V-D6):** the series file holds nothing per resolution |
 | V-O4 | Engine support for reading shredded Variant and pushing filters into shredded fields: Vortex scan, DataFusion, DuckDB, Spark, Trino | Docs to review; affects interop, not the PromQL path |
@@ -1768,7 +1767,7 @@ single logical `labels` view in the reader library.
 | V-O20 | Read raw chunk metadata (part key, chunk ID, row count) without chunk bytes, to compute `inputDigest` before stage 4 and skip unchanged reruns early | Optional optimization (§12.6.5) |
 | V-O21 | Labels repeated in every day's series file (§23.2): share one series file across several days, with daily sample files row-aligned to it, via a compaction job | Size from V-S5; design later |
 | V-O22 | Sort order within a metric run: `(ns, vShard)` (current) or `(vShard, ns)` (§21.2, §21.3) | Decide from namespace sizes per metric and the query mix on a production day |
-| V-O23 | Floor for small workspaces: minimum file-set size, footer and PUT overhead per workspace, short Spark tasks (§21.2) | Measure the workspace size distribution; consider a minimum below which per-ws files are still written but footers are trimmed |
+| V-O23 | ~~Floor for small workspaces~~ | **Resolved:** with ~10 workspaces per cell, the partly filled file set per workspace adds about 10 file sets per day, under 1.5% (§21.2) |
 
 ### Risks
 
@@ -1797,11 +1796,11 @@ What each major choice buys and what it costs. Items marked with an open are to 
 
 - **Cross-namespace GETs.** vShard comes after namespace, so a leaf's rows are a separate piece inside each
   namespace's part of the run, separated by the other leaves' rows (about (N−1)/N of each piece). Reads
-  within `coalesce-max-gap` (1 MiB) merge into one GET. At the §23.2 baseline of 82 B per series per day
-  at 5m, the gap stays under 1 MiB while a namespace has fewer than about 40k series in that metric, so
-  the leaf still makes about one GET per window. If sample bytes are 10× larger (V-O1), the limit drops to
-  about 4k series, and a large metric spread over many large namespaces costs about one GET per
-  namespace per window per leaf.
+  within `coalesce-max-gap` (1 MiB) merge into one GET. At the §23.2 baseline of about 1.25–2.5 KB per
+  series per window at 5m, the gap stays under 1 MiB only while a namespace has fewer than about
+  400–800 series in that metric. So a metric spread over many namespaces larger than that costs about
+  one GET per namespace per window per leaf, which is common at this data size. With 10–20 namespaces
+  per workspace, that is bounded at 10–20 GETs per window per leaf instead of 1.
 - **The alternative,** `(ws, metric, vShard, ns, labels)`, gives cross-namespace leaves one contiguous
   range per metric, but makes single-namespace queries filter `ns` inside every vShard. The choice depends
   on namespace sizes per metric and the query mix (V-O22).
@@ -1810,7 +1809,7 @@ What each major choice buys and what it costs. Items marked with an open are to 
 
 | Gains | Costs |
 |---|---|
-| Workspaces never share files: no cross-tenant bytes read, deleting a workspace is a file delete, label promotion is per workspace | Small workspaces make small files, each with a fixed footer cost, a tail-pack entry, PUTs and a short Spark task: about 60k objects at 183 days, versus about 36k if files could span workspaces (V-O23) |
+| Workspaces never share files: no cross-tenant bytes read, deleting a workspace is a file delete, label promotion is per workspace | Each workspace ends with a partly filled file set. With ~10 workspaces per cell that is about 10 extra file sets per day, under 1.5% of 840–1,680 (V-O23) |
 | No packing logic; evenly sized files; large metrics spread over several files | Cut points come from the previous day's estimates: a wrong estimate triggers a hard-cap spill, and boundaries move from day to day |
 | Small namespaces share files without a separate mechanism | A run that straddles a cut costs about 4 more GETs per leaf per day (§23.3) |
 | | File size also sets the job's parallelism: smaller files mean more tasks but more objects; larger files mean fewer, longer tasks |
@@ -1828,7 +1827,7 @@ What each major choice buys and what it costs. Items marked with an open are to 
 
 | Gains | Costs |
 |---|---|
-| No per-series offsets; each resolution has its own TTL; adding a resolution leaves series files untouched | Labels are rewritten every day: series files are about 20–100% of sample bytes (§23.2, V-O21) |
+| No per-series offsets; each resolution has its own TTL; adding a resolution leaves series files untouched | Labels are rewritten every day, though at 50–100 TB series files are under 1% of sample bytes (§23.2, V-O21) |
 | Simple atomic commit and expiry per day | A long query touches days × files: cold queries are GET-bound, about 11.5k GETs for a 90-day dashboard (§23.3) |
 | | Rewriting a day's series file means regenerating every resolution for that day (§12.6) |
 | | Freshness is about D+1, 4–6h (§12.5) |
@@ -1934,21 +1933,22 @@ A first projection, to be replaced by measured numbers (V-O1).
 
 ![Capacity projection: storage footprint, cold GETs per query under each lever, and cold latency per leaf](images/capacity-projection.svg)
 
-*Summary of §23.2–23.5. The figures are projections on an unreconciled baseline (V-O1); the sections
+*Summary of §23.2–23.5. The figures are projections from a 50–100 TB baseline (V-O1); the sections
 below keep only the derivations and findings the figure doesn't show.*
 
 ### 23.1 Inputs
 
 | Input | Value | Source |
 |---|---|---|
-| Downsampled data per partition | **1 TiB** (≈ 1,100 GB) at today's retention | Current deployments |
+| Downsampled data per partition | **50–100 TB** at today's retention, taken as logical bytes (if it includes Cassandra replication, divide by the replication factor) | Current estimate |
 | Active time series per partition | **40M** | Current deployments |
 | Retention | 5m: 183 days; 1m: 30 days | §7.2 |
 | Peak query load | **10 QPS** of dashboard queries, each over **3 months (90 days)** | Given |
 | Pods and query shards | 32 pods, N = 32, so 32 leaves per query (full fan-out, V-D15) | Given, V-D14 |
 | Windows per day | 3 (8h) | V-D16 |
 | Matched series per dashboard query | **2,000** (one metric in one namespace); sensitivity at 20,000 | Assumption |
-| File sets per day | ~150 (≈ 21–26 GB per day ÷ 256 MiB `target-file-bytes`, plus one partial file set per workspace for 50–100 workspaces) | Derived, §7.1 |
+| Workspaces and namespaces | ~10 workspaces per cell, 10–20 namespaces each (100–200 per cell; ≈ 200k–400k series per namespace on average) | Current estimate |
+| File sets per day | ~840–1,680 (≈ 0.9–1.8 TB per day ÷ 1 GiB `target-file-bytes`) | Derived, §7.1 |
 | Labels per series per day in the series file | 30–150 B compressed | Assumption; measured in V-S5 |
 | S3 prices | GET $0.40 per million; storage $0.023 per GB-month (S3 Standard) | AWS list prices |
 
@@ -1956,64 +1956,65 @@ A 90-day query starts beyond the 1m TTL (30 days), so it reads the **5m** resolu
 
 ### 23.2 Storage per partition
 
-**Splitting the 1 TiB by resolution.** A 1m day holds 5× the samples of a 5m day. Weight each retained
+**Splitting 50–100 TB by resolution.** A 1m day holds 5× the samples of a 5m day. Weight each retained
 day by its sample density:
 
 ```
 weight units = 183 days × 1 (5m) + 30 days × 5 (1m) = 183 + 150 = 333
-1 unit       = 1,100 GB / 333                        ≈ 3.30 GB
-5m day       ≈ 3.30 GB      → 183 days ≈ 604 GB
-1m day       ≈ 16.5 GB      →  30 days ≈ 495 GB        (sum ≈ 1,100 GB ✓)
+1 unit       = 50–100 TB / 333                        ≈ 150–300 GB
+5m day       ≈ 150–300 GB    → 183 days ≈ 27.5–55 TB
+1m day       ≈ 0.75–1.5 TB   →  30 days ≈ 22.5–45 TB     (sum ≈ 50–100 TB ✓)
 
-per series per day (5m) = 3.30 GB / 40M ≈ 82 B
-per series per day (1m) = 16.5 GB / 40M ≈ 412 B
+per series per day (5m) = 150–300 GB / 40M ≈ 3.75–7.5 KB   (≈ 1.25–2.5 KB per 8h window)
+per series per day (1m) = 0.75–1.5 TB / 40M ≈ 19–38 KB
 ```
 
-> **Sanity check, to reconcile (V-O1).** 82 B per series-day at 5m is 288 rows × 6 columns at about
-> 0.05 B per value. Compressed FiloDB vectors usually take about 1–3 B per value, which would give about
-> 1.4–4.3 KB per series-day and 10–31 TB for 5m alone. The 1 TiB baseline may count only part of the
-> series as active each day, mostly single-value schemas, or per-node storage. The tables below use
-> 1 TiB, and show a **10× sample bytes** sensitivity where it matters.
+> **Sanity check (V-O1).** 3.75–7.5 KB per series-day at 5m is 288 rows × 6 columns at about 2–4 B per
+> value, in line with compressed FiloDB vectors (about 1–3 B per value) for multi-column schemas. Vortex
+> encodings may do better; V-S2 and V-S5 measure it.
 
-**Object-store footprint ≈ 1.3–2.2 TB, ≈ $30–51 per month** (figure above). Series files are
-40M × 30–150 B = 1.2–6 GB per day × 183 days ≈ 0.22–1.1 TB; manifests, tail packs and promotion
-snapshots are assumed ≤ 1% of data.
+**Object-store footprint ≈ 50–101 TB, ≈ $1,150–2,325 per month** (S3 Standard; figure above). Series
+files are 40M × 30–150 B = 1.2–6 GB per day × 183 days ≈ 0.22–1.1 TB. Manifests, tail packs and
+promotion snapshots grow with row blocks and files, not bytes, and are measured in V-S3.
 
 | Objects | Math | Count |
 |---|---|---|
-| Series files | ~150/day × 183 days | 27.5k |
-| 5m sample files | ~150/day × 183 days | 27.5k |
-| 1m sample files | ~150/day × 30 days | 4.5k |
+| Series files | ~840–1,680/day × 183 days | 0.15–0.31M |
+| 5m sample files | ~840–1,680/day × 183 days | 0.15–0.31M |
+| 1m sample files | ~840–1,680/day × 30 days | 25–50k |
 | Manifest objects | ~4/day × 183 days | 0.7k |
-| **Total** | | **≈ 60k** |
+| **Total** | | **≈ 0.33–0.66M** |
 
-**Finding: labels repeat every day.** Today's Cassandra DS stores each part key once, whereas daily
-series files store every active series' labels again each day. Under this baseline the series files
-are **20–100%** of the sample data. A later compaction could share one series file across several days,
-with daily sample files row-aligned to it (V-O21).
+**Finding: labels are a small share.** Daily series files store every active series' labels again each
+day, but at this size that is 1.2–6 GB against 0.9–1.8 TB of samples per day, under 1%. Sharing series
+files across days (V-O21) is low priority.
 
-**Finding: the whole partition fits in the cell's segment cache.** Leaf *i* always runs on shard *i*'s
-owner, so each pod caches about 1/32 of the data:
+**Finding: the segment cache holds a working set, not the partition.** Leaf *i* always runs on shard
+*i*'s owner, so each pod is responsible for about 1/32 of the data:
 
 ```
-per-pod share = 1.3–2.2 TB / 32 ≈ 41–69 GB   ≪ 250 GiB segment cache per pod (§16)
+per-pod share           = 50–101 TB / 32               ≈ 1.6–3.2 TB    ≫ 250 GiB segment cache per pod (§16)
+90 days of 5m, per pod  = 27.5–55 TB × 90/183 / 32     ≈ 0.42–0.85 TB
 ```
 
-Once warm, nearly every read is local. Cold reads come from newly committed days, failovers, and pods
-restarted without their disk. The 250 GiB default could be reduced to about 100 GiB per pod.
+Even a 90-day window of 5m data across all series is 2–3× the cache. Hit rates therefore depend on how
+much dashboards overlap; repeated dashboards and recent days stay cached, ad-hoc long ranges go to S3.
+The cache size is worth revisiting with real query logs.
 
 ### 23.3 Per-query cost (90 days, 5m, 2,000 series, 32 leaves)
 
 ```
 GETs per leaf per day  = 1 (series slice) + 3 (one per window) = 4   (+4 if the slice straddles a cut)
 cold GETs per query    = 32 leaves × 90 days × 4               = 11,520
-bytes per query        ≈ 20–42 MB, so ≈ 1.8–3.6 KB per GET      (10× sample bytes: ≈ 155–175 MB)
+sample bytes per query = 2,000 × 90 × 3.75–7.5 KB              ≈ 0.68–1.35 GB   (+ 5–27 MB of series bytes)
+bytes per leaf         ≈ 21–43 MB, so ≈ 80–160 KB per sample GET
 decoded per leaf       = 1.62M samples × 16 B                  ≈ 26 MB   (within G8)
 ```
 
-**Finding: small queries are GET-bound.** At about 2–4 KB per GET, the cost and latency are in request
-count, not bytes. The levers in the figure: range-aware fan-out (V-O7) with 4 leaves gives
-`4 × 90 × 4 = 1,440` GETs per query (8× fewer); 1 window at 5m gives `32 × 90 × 2 = 5,760` (2× fewer).
+**Finding: queries are both GET- and bytes-heavy.** At about 80–160 KB per sample GET, request latency
+still dominates each GET, but bytes now matter for bandwidth at peak (§23.4). The GET levers in the
+figure still apply: range-aware fan-out (V-O7) with 4 leaves gives `4 × 90 × 4 = 1,440` GETs per query
+(8× fewer); 1 window at 5m gives `32 × 90 × 2 = 5,760` (2× fewer). Neither reduces bytes.
 
 ### 23.4 Peak throughput: 10 QPS of 90-day dashboards
 
@@ -2023,7 +2024,7 @@ commit):
 ```
 cell-wide GET rate   = 10 QPS × 11,520     = 115,200 GET/s, 3,600 per pod (budget ~4,000, §20)
 S3 GET cost at peak  ≈ $166 per hour
-bytes                ≈ 6–13 MB/s per pod   (10×: ≈ 50–55 MB/s)
+bytes                = 10 × 0.68–1.38 GB  ≈ 6.8–13.8 GB/s cell-wide, ≈ 210–430 MB/s per pod (1.7–3.5 Gbit/s)
 in-flight GETs/pod   = 10 queries × 64     = 640 → capped at 256 (§14.5), adds latency
 native decode memory = 10 queries × 26 MB  ≈ 260 MB per pod
 ```
@@ -2039,10 +2040,11 @@ because in-flight fetches are shared, and then ≈ 0. A query whose range is oth
 the newly committed day: `32 × 1 × 4 = 128` GETs.
 
 **Sensitivity: 20,000 series per query.** GET counts are unchanged, because blocks hold whole slices
-up to `max-block-samples`. Bytes and samples scale 10×: about 200–420 MB per query (10×: 1.5–1.75 GB),
-518M samples, and about 260 MB decoded per leaf. That fits the 512 MiB per-query G8 budget, but at
+up to `max-block-samples`. Bytes and samples scale 10×: about 6.8–13.8 GB per query and 210–430 MB per
+leaf, 518M samples, and about 260 MB decoded per leaf. That fits the 512 MiB per-query G8 budget, but at
 10 concurrent queries per pod it needs about 2.6 GB of native memory, about two thirds of the 4 GiB pod
-budget. Large queries are bytes- and memory-bound, not GET-bound.
+budget. Ten such queries per second cold would need 2–4 GB/s per pod, which isn't sustainable: large
+long-range queries depend on the cache, a coarser resolution (§7.2, adding 1h), or G4/G6 limits.
 
 ### 23.5 Cold query latency
 
@@ -2064,10 +2066,12 @@ as the slowest of 32 leaves, ≈ 0.8–1.3 s p50 and 2–3 s p99.
 
 **At the 10 QPS peak.** Each pod serves about 10 concurrent queries × 360 GETs. That is 3,600 GET/s
 against a budget of about 4,000 GET/s and 256 requests in flight, so pods run at about 85–90% of their
-S3 capacity. Queueing raises latency by about 1.5–3×: **≈ 2–4 s p50**. On a new bucket, the first cold
+S3 capacity, while pulling about 210–430 MB/s. Queueing raises latency by about 1.5–3×: **≈ 2–4 s
+p50**, more if the pod's network bandwidth is shared with other work. On a new bucket, the first cold
 peak can add `503 SlowDown` retries until S3 splits the hashed prefixes, which takes 30–60 minutes.
 
-**Warm.** 360 local NVMe reads at 0.1–1 ms plus CPU: **≈ 0.1–0.2 s**.
+**Warm** (a repeated dashboard, its slices cached). 360 local NVMe reads at 0.1–1 ms plus CPU:
+**≈ 0.1–0.2 s**.
 
 **Target.** A cold latency of a few seconds is acceptable for historical time ranges for now.
 
@@ -2082,18 +2086,19 @@ peak can add `503 SlowDown` retries until S3 splits the hashed prefixes, which t
 
 ### 23.6 Takeaways
 
-1. **Storage is small and cheap**: about 1.3–2.2 TB and $30–51 per month per partition. Labels
-   repeated per day are the largest avoidable cost (V-O21).
-2. **The whole partition fits in the cell's segment cache**, so steady-state S3 traffic comes mainly from
-   new days and failovers.
-3. **The cold peak is GET-bound**: 115k GET/s cell-wide and 3.6k per pod, close to the pod budget.
-   Range-aware fan-out (V-O7) is the main lever and should move into v1 for small queries.
+1. **Storage is about 50–101 TB and $1,150–2,325 per month per partition** on S3 Standard. Labels are
+   under 1% of it.
+2. **The segment cache holds a working set, not the partition**: each pod is responsible for 1.6–3.2 TB
+   against a 250 GiB cache, so hit rates depend on dashboard overlap and need measuring.
+3. **The cold peak is GET- and bandwidth-heavy**: 115k GET/s cell-wide, 3.6k per pod (close to the pod
+   budget), and 6.8–13.8 GB/s of reads. Range-aware fan-out (V-O7) cuts GETs and should move into v1
+   for small queries; bytes need the cache or a coarser resolution.
 4. **Cold latency is about 1 s at low load and 2–4 s at peak** (§23.5), which is acceptable for
    historical ranges.
 5. **Large queries are memory-bound**: G8 and per-pod native budgets need sizing for 20k-series,
    90-day dashboards.
-6. **The 1 TiB baseline needs reconciling** with expected bytes per sample before these numbers are used
-   for sizing (V-O1).
+6. **Bytes per sample with Vortex encodings** still need measuring before these numbers are used for
+   sizing (V-O1); the 50–100 TB baseline implies about 2–4 B per value.
 
 ---
 
