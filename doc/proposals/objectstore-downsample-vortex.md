@@ -477,6 +477,8 @@ message SampleFile {                                                // one per r
   uint64 countSectionOffset = 8; uint32 countSectionLength = 9;     // V-D22
   SeriesRef alignedSeries = 10;                                     // the series file this file is row-aligned with (§12.6.4)
   bytes contentDigest = 11;                                         // logical digest of the file's data (§12.6.3)
+  int64 spanStartMs = 12; int64 spanEndMs = 13;                     // time span the file covers, [start, end); one day today
+  repeated int64 windowStartMs = 14;                                // window k covers [windowStartMs[k], windowStartMs[k+1] or spanEndMs)
 }
 message SeriesRef  { string path = 1; string generation = 2; uint64 rowCount = 3; bytes contentDigest = 4; }
 message SortKey    { string ws = 1; string metric = 2; string ns = 3; uint32 vShard = 4; }   // prefix of the sort key
@@ -500,7 +502,7 @@ message DayManifest {
   string dataset = 1; string day = 2; string generation = 3;
   uint32 formatVersion = 4; string container = 5; string vortexVersion = 6;   // V-D11
   repeated string encodingSet = 7;                                             // allowed encodings used
-  uint32 vShardBits = 8; map<string, uint32> windowsPerRes = 9;
+  uint32 vShardBits = 8; map<string, uint32> windowsPerRes = 9;            // config the writer used; readers use SampleFile spans
   uint32 hashVersion = 10; repeated string hashExcludedLabels = 11;            // §5.2
   repeated FileEntry files = 12; repeated NsInfo namespaces = 13;
   uint64 createdAtMs = 14; string previousGeneration = 15;                     // §12.6.2
@@ -731,8 +733,11 @@ Windows are configured per resolution: `windowDuration = 24h / windowCount`, and
 | **3 (default)** | Short-range queries read at most ⅓ of a day per edge | A full-day read is 3 GETs per leaf |
 | 4–24 | Finer pruning | More GETs and larger footers for long ranges |
 
-- `w = floor((ts − dayStart) / windowDuration)`, with every value read from the manifest. Window field
-  names are generated; readers never hard-code a count.
+- **Explicit window boundaries.** The writer derives windows from this config, but records each sample
+  file's span and window start times in the manifest (`SampleFile.spanStartMs`, `windowStartMs`).
+  Readers use only those boundaries, never `24h / count` or the day start, so a file covering a week or a
+  month (compaction, §12.7) needs no format change. Window field names are generated; readers never
+  hard-code a count.
 - A count change is config-only and applies to new days; days with different counts mix in one query.
 - If long-range GET cost dominates, set the coarse resolution to 1 window. Long-range queries use it
   anyway.
@@ -1046,6 +1051,48 @@ data would be the same, so the job could skip stage 4. `inputDigest` is only kno
 metadata is read, which today happens during stage 4. A cheaper pre-check depends on reading chunk
 metadata without the chunk bytes (V-O20).
 
+### 12.7 Weekly or monthly compaction (to be detailed later)
+
+Placeholder. The design will be detailed in a later iteration (V-O24).
+
+**Goal.** Cut GETs for long-range queries. Daily files cost a leaf about 4 GETs per day (one series
+slice and one per window), so a 90-day query is about 360 GETs per leaf and 11,520 per query (§23.3).
+Long ranges, not bytes, drive the cold-peak GET rate.
+
+**Sketch.** A compaction job rewrites the daily files of a closed period (a week or a month) into one
+file set per period, S3 to S3, with no raw data:
+- **One series file per period.** Each series appears once, with its labels stored once instead of once
+  per day (subsumes V-O21), and cross-day alignment (§14.5) is done at write time instead of per query.
+- **Sample files with period-sized windows,** for example one window per week, so a leaf's slice for
+  the whole period is one byte range.
+- **Same sort order, vShards and row alignment,** so slicing, query sharding and the reader are
+  unchanged.
+
+**Effect on GETs** (90-day 5m query, 2,000 series, 32 leaves, one window per compacted period):
+
+| Layout | GETs per leaf | GETs per query |
+|---|---|---|
+| Daily files (today) | 90 days × 4 = 360 | 11,520 |
+| Weekly compaction | ~13 weeks × 2 ≈ 26 | ≈ 830 |
+| Monthly compaction | ~4 months × 2 ≈ 8 | ≈ 260 |
+
+**Already in place.** Same sort order and vShards in every file, so compaction is a streaming merge of
+sorted daily files per workspace; row alignment; manifests may reference files from other generations
+(§7.2 GC); per-file shredding and schemas; explicit window boundaries per sample file (§9.2); a reader
+that works in spans, not days (§14.5).
+
+**To work out later**
+- Which resolutions to compact: 5m (183-day TTL) and a future 1h; probably not 1m (30-day TTL).
+- Period and window size per resolution; over-read for short ranges inside a compacted period.
+- Manifests: a period manifest that supersedes its days, with an atomic switch, recording its source
+  days' generations so that a later rerun of one day makes the reader fall back to daily files until
+  the period is recompacted.
+- Never compacting across a change in hash version, vShard bits, target schema or window config (§5.5).
+- Retention: a compacted file expires with its last day, so expiry becomes coarser.
+- Interaction with range-aware fan-out (V-O7) and the segment cache: compaction writes new paths, so
+  cached daily blocks go cold.
+- Job cost: about 0.9–1.8 TB per day rewritten once per period.
+
 ---
 
 ## 13. Rust Architecture and JNI Bridges
@@ -1127,7 +1174,7 @@ Bridge rules:
 ### 13.4 Handing samples to the query engine (V-D9)
 
 `RawChunkSet` takes `Array[ByteBuffer]`, and `UnsafeUtils.BOLfromBuffer` reads direct buffers by
-address. For each series, day and window, the reader emits one chunk set:
+address. For each series, span and window, the reader emits one chunk set:
 - **`info`**: 28 bytes, synthesized: chunk ID from start time, row count, start and end times.
 - **`ts`**: a delta-delta const vector (`DeltaDeltaConstDataReader`) when the window is exactly regular,
   otherwise an uncompressed `long` vector (`VECTORTYPE_BINSIMPLE` / `SUBTYPE_PRIMITIVE_NOMASK`,
@@ -1251,13 +1298,16 @@ day. The numbered list below is the detailed version.*
 
 ### 14.5 Cross-day assembly, fetch and parallelism
 
-- **Alignment.** Rust hash-joins series across days on canonical label bytes: a map from labels to
-  series ID, plus a per-day array of `(seriesRow, seriesId)` in file order. The distinct count is
-  checked as entries are added (G5). Series are emitted in sort-key order. All days share one vShard assignment
-  within a planned time segment (§5.5), so each day's rows are consumed in ascending order.
-- **Concatenation.** Days don't overlap in time, so a series' chunk sets are concatenated with no merge.
-  One partition per (series, day) would produce duplicate range-vector keys and wrong window results
-  across midnight.
+- **Spans, not days.** The reader's unit is a file set's **span**, the time range it covers (§7.3,
+  `SampleFile.spanStartMs` / `spanEndMs`). Today every span is one day; a compacted file set (§12.7)
+  would have a longer one. Nothing below assumes a span's length.
+- **Alignment.** Rust hash-joins series across spans on canonical label bytes: a map from labels to
+  series ID, plus a per-span array of `(seriesRow, seriesId)` in file order. The distinct count is
+  checked as entries are added (G5). Series are emitted in sort-key order. All spans share one vShard
+  assignment within a planned time segment (§5.5), so each span's rows are consumed in ascending order.
+- **Concatenation.** Spans don't overlap in time, so a series' chunk sets are concatenated with no
+  merge. One partition per (series, span) would produce duplicate range-vector keys and wrong window
+  results at span boundaries such as midnight.
 - **Fetch.** A slice's row range maps, per touched window section, to row blocks and segments via
   cached footers. `RangePlanner` merges ranges while
   `gap ≤ 1 MiB` and the merged range is ≤ 16 MiB. Misses go through the segment cache (§16).
@@ -1340,7 +1390,7 @@ query session close ──► release(handle)                 frees batch memory
    - It aligns days by canonical label bytes, checking G5 as it goes, then checks G8.
    - On a failed limit it completes with a limit error, before any sample bytes are fetched.
 5. **Complete.** Rust keeps a **scan plan** in native memory: for each series, in sort order, its
-   `(day, row)` list, plus the window sections the query touches. It returns compact label bytes and
+   `(span, row)` list, plus the window sections the query touches. It returns compact label bytes and
    estimates.
 
 **3. Back in Scala.** The shard rebuilds part keys with `RecordBuilder` from the returned labels,
@@ -1363,7 +1413,7 @@ batches ahead of the consumer.
   ```
   [batch header: nSeries]
   [per series: lookup index, nChunkSets]
-  [per chunk set (one per day × window): 28-byte info, vector offsets]
+  [per chunk set (one per span × window): 28-byte info, vector offsets]
   [vector bytes, each with a FiloDB wire header (§13.4)]
   ```
 - **Hand to the JVM.** Rust wraps the buffer with `NewDirectByteBuffer`. Scala slices it per vector into
@@ -1768,9 +1818,10 @@ single logical `labels` view in the reader library.
 | V-O18 | `QueryLogLabelPromotionProvider` inputs: where alert and dashboard queries are logged, origin tagging, retention of the label-usage table | Before F2 |
 | V-O19 | Series and sample file layouts, zone-map contents and placement in the tail, sparse key-index encoding (§8.5), membership filters, intra-vShard sort labels | Being designed separately |
 | V-O20 | Read raw chunk metadata (part key, chunk ID, row count) without chunk bytes, to compute `inputDigest` before stage 4 and skip unchanged reruns early | Optional optimization (§12.6.5) |
-| V-O21 | Labels repeated in every day's series file (§23.2): share one series file across several days, with daily sample files row-aligned to it, via a compaction job | Size from V-S5; design later |
+| V-O21 | Labels repeated in every day's series file (§23.2): share one series file across several days, with daily sample files row-aligned to it, via a compaction job | Subsumed by weekly or monthly compaction (V-O24) |
 | V-O22 | Sort order within a metric run: `(ns, vShard)` (current) or `(vShard, ns)` (§21.2, §21.3) | Decide from namespace sizes per metric and the query mix on a production day |
 | V-O23 | ~~Floor for small workspaces~~ | **Resolved:** with ~10 workspaces per cell, the partly filled file set per workspace adds about 10 file sets per day, under 1.5% (§21.2) |
+| V-O24 | Weekly or monthly compaction to cut GETs on long-range queries (§12.7): periods, windows, manifests, reruns, retention, cache effects | To be detailed in a later iteration |
 
 ### Risks
 
@@ -2086,6 +2137,8 @@ peak can add `503 SlowDown` retries until S3 splits the hashed prefixes, which t
 - **1 window per day at 5m** halves the sample GETs.
 - **Fewer leaves for small queries** (V-O7) keeps per-leaf latency about the same, but cuts per-pod load
   about 8×, so peak latency stays near low-load latency.
+- **Weekly or monthly compaction** (§12.7, V-O24) cuts a 90-day query from 360 GETs per leaf to about
+  26 (weekly) or 8 (monthly).
 
 ### 23.6 Takeaways
 
