@@ -161,6 +161,7 @@ flowchart LR
 | V-D23 | Labels (other than `_ws_`, `_ns_`, metric) are one **`labels` column of type Variant**, shredded per file (§8.2). Gated by spike V-S5; fallback is a map plus promoted columns. | Proposed |
 | V-D24 | The shredded keys come from a **pluggable `LabelPromotionProvider`** that returns a workspace's frequently filtered labels, merged with always-shredded labels and a presence-coverage baseline (§8.3) | Proposed |
 | V-D25 | **Hashed object-store paths**: data file keys start with 20 bits of deterministic entropy in base2 directories, as in Iceberg's object-store layout. Manifests stay at readable per-day paths. (§7.1) | Proposed |
+| V-D26 | **Queries are scoped to one workspace.** A query must pin `_ws_` with Equals; queries without it, or whose `_ws_` In/regex matches more than one workspace, are rejected before any IO (G0, §15). The planner enforces it first: for a query whose range reaches this store, `ShardKeyRegexPlanner` and the multi-partition planners reject a `_ws_` In or regex that resolves to more than one workspace instead of splitting it into per-workspace sub-plans. The leaf check is the backstop. A 90-day query across all ~10 workspaces would touch 75k–150k files. | Proposed |
 
 ---
 
@@ -1224,8 +1225,9 @@ sequenceDiagram
 *Steps 1–4 use only cached metadata; a leaf typically pays 1 series GET and up to 3 sample GETs per
 day. The numbered list below is the detailed version.*
 
-1. **Workspace.** `_ws_` Equals: binary search on `wsSections` (the common case); `_ws_` regex: scan
-   the sections. No `_ws_` filter: all sections, bounded by `max-files-per-query`.
+1. **Workspace.** `_ws_` Equals: binary search on `wsSections`. An In or regex is resolved against the
+   sections and allowed only if it matches one workspace. No `_ws_` filter, or more than one match: the
+   query is rejected (V-D26).
 2. **Files by key range** within each workspace, with the tightest bound the filters give: metric Equals
    → `(metric)`; plus `_ns_` Equals/In → `(metric, ns)`; metric regex → the ranges of the matching
    values, or all of the workspace's files. The leaf's vShard range skips files that hold only other
@@ -1402,7 +1404,8 @@ batches ahead of the consumer.
 ```
                        IO performed so far                          check
   ┌──────────────────────────────────────────────────────────┐
-  │ G0  plan: days × files ≤ max-files-per-query;            │  none (cached manifests and footers)
+  │ G0  plan: one workspace (V-D26);                         │  none (cached manifests and footers)
+  │     days × files ≤ max-files-per-query;                  │
   │     est. GETs (leaves × files × windows) ≤ max-gets      │
   │ G1  rows of matching zones × (vShard share) upper bound  │  none (key index in the tail)
   ├──────────────────────────────────────────────────────────┤
@@ -1644,7 +1647,7 @@ filodb.vortex-downsample {
     per-query-inflight-bytes = 256 MiB
     per-query-decode-bytes = 512 MiB    # G8
     native-memory-max-bytes = 4 GiB     # per pod
-    max-files-per-query = 20000
+    max-files-per-query = 20000         # per query, after the single-workspace check (V-D26)
     max-gets-per-query = 20000          # G0
     metadata-dir = "/var/filodb/vx-meta"   # manifests + tail packs; PVC recommended
     footer-cache-max-bytes = 512 MiB
@@ -1813,7 +1816,7 @@ What each major choice buys and what it costs. Items marked with an open are to 
 | No packing logic; evenly sized files; large metrics spread over several files | Cut points come from the previous day's estimates: a wrong estimate triggers a hard-cap spill, and boundaries move from day to day |
 | Small namespaces share files without a separate mechanism | A run that straddles a cut costs about 4 more GETs per leaf per day (§23.3) |
 | | File size also sets the job's parallelism: smaller files mean more tasks but more objects; larger files mean fewer, longer tasks |
-| | A query without `_ws_` touches every file of the day, bounded only by `max-files-per-query` |
+| | Queries across workspaces aren't supported: a query must pin one `_ws_` (V-D26) |
 
 **Zones and the sparse sort-key index (§8.5)**
 
@@ -1894,7 +1897,7 @@ flowchart LR
   cache, G0–G8, the JNI reader bridge.
 - **F4 – Shard and factory**, with metrics: GETs and bytes per phase, cache hit ratios, slice sizes per
   leaf, the vShard-size histogram, `SlowDown` count, native memory.
-- **F5 – Planner**: DS `num-shards`, `vShardRange` on leaves (proto), target-schema routing with split
+- **F5 – Planner**: single-workspace enforcement before shard-key regex expansion (V-D26), DS `num-shards`, `vShardRange` on leaves (proto), target-schema routing with split
   and stitch at change points, `latestDownsampleTimestampFn`, an audit for assumptions that DS and raw
   shard counts are equal, per-partition `downsample-store`, shadow subtree execution.
 - **F6 – Load tests and vetting**, including the burst gate with a cold cache. Tune N, windows, row-block
@@ -1915,7 +1918,7 @@ flowchart LR
 | Target schema | Single-leaf routing equals full fan-out; correct stitched results across a change (`rate` across it) |
 | Encodings | Round trip per schema and allowed encoding; files written with each encoding set mix in one query; unknown custom encodings fail clearly |
 | Handoff | Identical query results to the Cassandra DS path across schemas and functions, including across midnight |
-| Limits | Each G-check rejects before the IO it claims to precede (IO counters) |
+| Limits | Each G-check rejects before the IO it claims to precede (IO counters); queries without exactly one `_ws_` are rejected with no IO (V-D26) |
 | Elasticity | Changing N at runtime gives identical results |
 | Segment cache | Results identical with the cache cold, warm, partial or disabled; concurrent misses issue one GET; pinned slots never evicted; crash recovery never serves a partial slot |
 | Bridge | Leaks under cancellation and failure; panics fail the call, not the JVM; native memory budgets enforced |
