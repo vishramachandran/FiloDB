@@ -196,6 +196,12 @@ Facts that shape this design (citations in the appendix):
 
 ### 5.1 Principle
 
+![vShards and query shards: 256 fixed hash slots, owned in contiguous ranges; changing N moves no data](images/vshards.svg)
+
+*Every series hashes to one of 256 vShards. Query shards own contiguous ranges of them, so N can change
+without rewriting data; target-schema queries go to one shard; a large run cut across files is cut on
+vShard boundaries.*
+
 - The **raw cluster** keeps its ingestion shards. The **downsample cluster** has its own **N query
   shards** (default 32) and its own pod count.
 - No shard number is stored. Every series carries a **colocation hash** and a **virtual shard
@@ -276,18 +282,8 @@ inside one metric run:
 - If N > 2^B for old days with a smaller B, shards share vShards and the reader adds a per-row check on
   the next bits of `coloc_hash`. That's slower but correct. B is recorded per day.
 
-**Finding a shard's slice (no per-row hashing).** For each file that survives key-range pruning:
-1. **Zones**: binary search on the file's sparse sort-key index (§8.5) gives the zones that can hold
-   `(ws, metric)`, narrowed by `_ns_` and the vShard range when the index entries allow it.
-2. **Metric run rows**: within those zones, the run ends of the sorted, run-end-encoded `metric` column
-   give `[runFrom, runTo)`.
-3. **Namespace sub-runs**: `ns` is run-end encoded within the metric run. An `_ns_` Equals/In keeps the
-   matching sub-runs; a regex is evaluated once per distinct ns value; no `_ns_` filter keeps all of
-   them.
-4. **vShard range in each sub-run**: `vShard` is run-end encoded with at most 2^B runs per
-   (ws, metric, ns), so the run ends give `[rowFrom, rowTo)` directly.
-5. **Remaining label filters**, and later sample fetches, are evaluated only within those row ranges.
-
+**Finding a shard's slice needs no per-row hashing:** the key index narrows a file to a few zones, and
+the run ends of `metric`, `ns` and `vShard` give the slice's rows directly (§14.4 and its figure).
 Without the vShard in the sort key, every shard would read all of a run's labels, evaluate a hash per
 row, and fetch samples scattered across the whole run.
 
@@ -334,17 +330,8 @@ Start at N = 32, B = 8. N can change later without rewriting data; raising B for
 
 ## 6. Data Model: Series Table and Sample Tables
 
-```
-series file (one per file set, per day)         sample file (one per resolution, row-aligned with the series file)
-row i = one series                              row i = the same series
-┌───────────────────────────────────────┐       ┌───────────────────────────────────────────────────────────────┐
-│ row ws ns metric vShard coloc_hash    │       │ count section:  n_w0  n_w1  n_w2                              │
-│ labels… schema min_ts max_ts          │  ⇔    │ w0: { ts: List<i64>,                                          │
-│                                       │       │       ds-gauge:     { min, max, sum, count, avg: List<f64> }, │
-│                                       │       │       prom-counter: { last: List<f64> }, … }                  │
-│                                       │       │ w1: { … }   w2: { … }                                         │
-└───────────────────────────────────────┘       └───────────────────────────────────────────────────────────────┘
-```
+A file set is one series file (one row per series) plus one sample file per resolution, row-aligned with
+it; the figure in §10 shows them side by side, and §8.1 and §9.1 give their columns.
 
 - **Row alignment (V-D6).** Every sample file has exactly the series file's row count, in the same
   order. A series with no samples at a resolution, or in a window, has a null row there. The writer
@@ -790,6 +777,11 @@ compressor picks per row block, restricted to the allowed set.
 
 ## 10. Row Blocks and Segment Order
 
+![File anatomy: a series file and row-aligned sample files, and the window-major, block-major byte order](images/file-anatomy.svg)
+
+*A leaf's slice is the same rows in every file of a file set, and window-major, block-major order makes
+it one byte range, so one GET, per window.*
+
 Terms: a **row block** is a contiguous range of rows that the writer compresses together (a Vortex
 chunk). Each column of a block is stored as one or more **segments**, the unit Vortex reads. "Chunk"
 in FiloDB's own sense (a `ChunkSet`) appears only in the JVM handoff (§13.4).
@@ -818,10 +810,8 @@ about one GET per window and few wasted bytes.
 **Rule 2: window-major, block-major segment order.**
 - By default, columnar writers emit each column's blocks together, so a slice across about 6–10 columns
   becomes 6–10 separate byte ranges spread across the file.
-- The writer instead emits, in file order:
-  ```
-  [count section: all blocks]  [w0: block 0 (all columns), block 1, …]  [w1: …]  …  [w<W-1>: …]  [footer]
-  ```
+- The writer instead emits the count section, then one section per window, then the footer (figure
+  above).
 - Within a window section, all columns of block *k* come before block *k*+1, so a slice's rows in one
   window are **one contiguous byte range: one GET per window per leaf**.
   - Columns of schemas absent from the slice are null runs of near-zero size inside that range.
@@ -1230,6 +1220,11 @@ sequenceDiagram
 
 ### 14.4 Filter evaluation per (day, file)
 
+![Read path from a PromQL query to the bytes it fetches](images/read-path.svg)
+
+*Steps 1–4 use only cached metadata; a leaf typically pays 1 series GET and up to 3 sample GETs per
+day. The numbered list below is the detailed version.*
+
 1. **Workspace.** `_ws_` Equals: binary search on `wsSections` (the common case); `_ws_` regex: scan
    the sections. No `_ws_` filter: all sections, bounded by `max-files-per-query`.
 2. **Files by key range** within each workspace, with the tightest bound the filters give: metric Equals
@@ -1241,8 +1236,9 @@ sequenceDiagram
    from the file means no match).
 4. **Zones:** the sparse sort-key index, then column zone maps (`min_ts`/`max_ts`, shredded
    `typed_value` min/max), keep only zones that can match (§8.5).
-5. **Slice:** within those zones, the metric run, then the namespace sub-runs matching `_ns_` (all of
-   them when `_ns_` is absent), then the vShard range within each (§5.3).
+5. **Slice:** within those zones, the run ends of `metric` give the metric run; `ns` sub-runs are kept
+   for `_ns_` Equals/In, a regex is evaluated once per distinct ns value, and no `_ns_` keeps them all;
+   `vShard` (at most 2^B runs per (ws, metric, ns)) gives `[rowFrom, rowTo)` for the leaf's vShards.
 5. **Filters on shredded keys** run on the key's `typed_value` dictionary within the slice:
    Equals/In by dictionary lookup; regex on dictionary entries, memoized, reusing the existing Rust
    regex handling in `filodb_core`; NotEquals/NotRegex as complements; `k=""` matches rows where the key
@@ -1936,6 +1932,11 @@ flowchart LR
 
 A first projection, to be replaced by measured numbers (V-O1).
 
+![Capacity projection: storage footprint, cold GETs per query under each lever, and cold latency per leaf](images/capacity-projection.svg)
+
+*Summary of §23.2–23.5. The figures are projections on an unreconciled baseline (V-O1); the sections
+below keep only the derivations and findings the figure doesn't show.*
+
 ### 23.1 Inputs
 
 | Input | Value | Source |
@@ -1974,16 +1975,9 @@ per series per day (1m) = 16.5 GB / 40M ≈ 412 B
 > series as active each day, mostly single-value schemas, or per-node storage. The tables below use
 > 1 TiB, and show a **10× sample bytes** sensitivity where it matters.
 
-**Object-store footprint**
-
-| Component | Math | Size |
-|---|---|---|
-| Sample files, 5m | 3.30 GB/day × 183 days | ≈ 604 GB |
-| Sample files, 1m | 16.5 GB/day × 30 days | ≈ 495 GB |
-| Series files (labels, per day) | 40M × 30–150 B = 1.2–6 GB/day × 183 days | **≈ 0.22–1.1 TB** |
-| Manifests, tail packs, promotion snapshots | Assume ≤ 1% of data | ≈ 0.01–0.02 TB |
-| **Total** | | **≈ 1.3–2.2 TB** |
-| S3 Standard cost | 1,300–2,200 GB × $0.023 | ≈ $30–51 per month |
+**Object-store footprint ≈ 1.3–2.2 TB, ≈ $30–51 per month** (figure above). Series files are
+40M × 30–150 B = 1.2–6 GB per day × 183 days ≈ 0.22–1.1 TB; manifests, tail packs and promotion
+snapshots are assumed ≤ 1% of data.
 
 | Objects | Math | Count |
 |---|---|---|
@@ -2011,24 +2005,15 @@ restarted without their disk. The 250 GiB default could be reduced to about 100 
 ### 23.3 Per-query cost (90 days, 5m, 2,000 series, 32 leaves)
 
 ```
-series per leaf            = 2,000 / 32                       ≈ 62.5
-GETs per leaf per day      = 1 (series slice) + 3 (one per window)  = 4   (one file; +4 if the slice straddles a cut)
-cold GETs per query        = 32 leaves × 90 days × 4          = 11,520
-samples per query          = 2,000 × 90 days × 288/day        ≈ 51.8M     (≈ 1.62M per leaf)
-sample bytes per query     = 2,000 × 90 × 82 B                ≈ 14.8 MB   (10×: ≈ 148 MB)
-series bytes per query     = 2,000 × 90 × 30–150 B            ≈ 5.4–27 MB
-total bytes per query      ≈ 20–42 MB                         (10×: ≈ 155–175 MB)
-average bytes per GET      ≈ 20–42 MB / 11,520                ≈ 1.8–3.6 KB  (10×: ≈ 13–15 KB)
-decoded per leaf (ts + 1 value column, 16 B per sample) = 1.62M × 16 B ≈ 26 MB   (within G8)
+GETs per leaf per day  = 1 (series slice) + 3 (one per window) = 4   (+4 if the slice straddles a cut)
+cold GETs per query    = 32 leaves × 90 days × 4               = 11,520
+bytes per query        ≈ 20–42 MB, so ≈ 1.8–3.6 KB per GET      (10× sample bytes: ≈ 155–175 MB)
+decoded per leaf       = 1.62M samples × 16 B                  ≈ 26 MB   (within G8)
 ```
 
-**Cold latency:** see §23.5.
-
 **Finding: small queries are GET-bound.** At about 2–4 KB per GET, the cost and latency are in request
-count, not bytes. Full fan-out (32 leaves) and 3 windows multiply the request count. Two levers:
-- **Range-aware fan-out (V-O7):** size the leaf count from manifest stats. With 4 leaves:
-  `4 × 90 × 4 = 1,440` GETs per query, 8× fewer.
-- **1 window for 5m:** `32 × 90 × (1 + 1) = 5,760` GETs per query, 2× fewer.
+count, not bytes. The levers in the figure: range-aware fan-out (V-O7) with 4 leaves gives
+`4 × 90 × 4 = 1,440` GETs per query (8× fewer); 1 window at 5m gives `32 × 90 × 2 = 5,760` (2× fewer).
 
 ### 23.4 Peak throughput: 10 QPS of 90-day dashboards
 
@@ -2036,14 +2021,11 @@ count, not bytes. Full fan-out (32 leaves) and 3 windows multiply the request co
 commit):
 
 ```
-cell-wide GET rate   = 10 QPS × 11,520           = 115,200 GET/s
-per pod              = 115,200 / 32              = 3,600 GET/s      (pod budget ~4,000, §20)
-cell-wide bytes      = 10 × 20–42 MB             ≈ 0.2–0.42 GB/s    (10×: ≈ 1.55–1.75 GB/s)
-per pod bytes        ≈ 6–13 MB/s                                    (10×: ≈ 50–55 MB/s)
-S3 GET cost at peak  = 115,200 GET/s × 3,600 s × $0.40/1M  ≈ $166 per hour
-concurrent queries   = 10 QPS × ~1 s cold latency ≈ 10 per pod (each query has a leaf on every pod)
-in-flight GETs/pod   = 10 queries × 64          = 640  → capped at 256 (§14.5), adds latency
-native decode memory = 10 queries × 26 MB        ≈ 260 MB per pod
+cell-wide GET rate   = 10 QPS × 11,520     = 115,200 GET/s, 3,600 per pod (budget ~4,000, §20)
+S3 GET cost at peak  ≈ $166 per hour
+bytes                ≈ 6–13 MB/s per pod   (10×: ≈ 50–55 MB/s)
+in-flight GETs/pod   = 10 queries × 64     = 640 → capped at 256 (§14.5), adds latency
+native decode memory = 10 queries × 26 MB  ≈ 260 MB per pod
 ```
 
 **S3 prefixes.** At about 5,500 GET/s per partitioned prefix, a cold peak needs at least
@@ -2052,17 +2034,9 @@ native decode memory = 10 queries × 26 MB        ≈ 260 MB per pod
 therefore see `503 SlowDown`, absorbed by AIMD backoff (§14.5). For new partitions, ask AWS to
 pre-partition the bucket prefix.
 
-**With the cache**
-
-| Scenario | GETs per query | Cell-wide GET/s at 10 QPS | Per pod | GET cost per peak hour |
-|---|---|---|---|---|
-| Cold, full fan-out, 3 windows | 11,520 | 115,200 | 3,600 | ≈ $166 |
-| Cold, range-aware fan-out (4 leaves) | 1,440 | 14,400 | 450 | ≈ $21 |
-| Cold, 1 window for 5m | 5,760 | 57,600 | 1,800 | ≈ $83 |
-| Cache hit rate 90% | 1,152 | 11,520 | 360 | ≈ $17 |
-| Warm (whole partition cached, §23.2) | ≈ 0 | ≈ 0 | ≈ 0 | ≈ 0 |
-| Same dashboard, many users | 11,520 first load (in-flight dedup), then ≈ 0 | — | — | — |
-| Next day: one newly committed day per distinct query | 32 × 1 × 4 = 128 | 1,280 | 40 | ≈ $2 |
+**With the cache** (scenarios in the figure). A dashboard loaded by many users pays the cold GETs once,
+because in-flight fetches are shared, and then ≈ 0. A query whose range is otherwise cached pays only for
+the newly committed day: `32 × 1 × 4 = 128` GETs.
 
 **Sensitivity: 20,000 series per query.** GET counts are unchanged, because blocks hold whole slices
 up to `max-block-samples`. Bytes and samples scale 10×: about 200–420 MB per query (10×: 1.5–1.75 GB),
@@ -2083,18 +2057,10 @@ cache. Metadata (manifests, tail packs, footers) is always on local disk.
 - Per leaf: 90 series-slice GETs, then 270 sample GETs (3 windows × 90 days). The series slices must be
   read first, because the limit checks run before any sample IO (§15).
 
-**Breakdown at low load**
-
-| Step | Math | Time |
-|---|---|---|
-| Planning and dispatch to 32 leaves | Cached manifests, Akka dispatch | 10–20 ms |
-| Lookup: series slices | 90 GETs ÷ 64 in flight = 2 rounds × 100–150 ms | 200–300 ms |
-| Lookup CPU: filters, aligning 90 days, limit checks, part keys for about 62 series | Small | 5–20 ms |
-| Scan: sample blocks | 270 GETs ÷ 64 = 5 rounds × 100–150 ms | 500–750 ms |
-| Decode and range functions, overlapped with IO | 1.62M samples per leaf: Rust decode ≈ 5–10 ms; JVM `rate` at 50–100M samples/s, parallelism 8 ≈ 5–10 ms | 20–50 ms, mostly hidden |
-| Leaf results and merge at the root | Partial aggregates | 10–30 ms |
-| **Per leaf** | | **≈ 0.75–1.15 s** |
-| **Query** (slowest of 32 leaves) | Tail amplification, occasional retries | **≈ 0.8–1.3 s p50; 2–3 s p99** |
+**At low load** (breakdown in the figure). Series slices take 90 GETs ÷ 64 in flight = 2 rounds
+(200–300 ms); sample blocks take 270 GETs ÷ 64 = 5 rounds (500–750 ms); planning, lookup CPU, decode
+(overlapped with IO) and the root merge add tens of milliseconds. Per leaf ≈ 0.75–1.15 s; the query,
+as the slowest of 32 leaves, ≈ 0.8–1.3 s p50 and 2–3 s p99.
 
 **At the 10 QPS peak.** Each pod serves about 10 concurrent queries × 360 GETs. That is 3,600 GET/s
 against a budget of about 4,000 GET/s and 256 requests in flight, so pods run at about 85–90% of their
