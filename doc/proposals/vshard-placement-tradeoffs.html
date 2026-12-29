@@ -1,0 +1,188 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Where to put vShard in the sort key</title>
+<style>
+.viz-root {
+  color-scheme: light;
+  --surface-0: #f6f6f4;
+  --surface-1: #ffffff;
+  --border: #e3e3e0;
+  --text-primary: #191919;
+  --text-secondary: #666666;
+  --cell-idle: #e9e9e6;
+  --cell-other: #d2d2ce;
+  --need: #257de0;
+  --over: #9dc8f7;
+  --good: #0aac23;
+  --warn: #f2a600;
+  --bad: #dc3c3d;
+  --pick: #257de0;
+}
+@media (prefers-color-scheme: dark) {
+  :root:where(:not([data-theme="light"])) .viz-root {
+    color-scheme: dark;
+    --surface-0: #111111; --surface-1: #191919; --border: #2e2e2e;
+    --text-primary: #efefef; --text-secondary: #9c9c9c;
+    --cell-idle: #2c2c2c; --cell-other: #444444;
+    --need: #338ced; --over: #1b64be;
+    --good: #0aac23; --warn: #fbb315; --bad: #eb6263; --pick: #338ced;
+  }
+}
+:root[data-theme="dark"] .viz-root {
+  color-scheme: dark;
+  --surface-0: #111111; --surface-1: #191919; --border: #2e2e2e;
+  --text-primary: #efefef; --text-secondary: #9c9c9c;
+  --cell-idle: #2c2c2c; --cell-other: #444444;
+  --need: #338ced; --over: #1b64be;
+  --good: #0aac23; --warn: #fbb315; --bad: #eb6263; --pick: #338ced;
+}
+* { box-sizing: border-box; }
+body { margin: 0; }
+.viz-root {
+  font: 14px/1.4 -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif;
+  background: var(--surface-0); color: var(--text-primary);
+  padding: 28px; min-height: 100vh;
+}
+h1 { font-size: 22px; margin: 0 0 4px; }
+.sub { color: var(--text-secondary); margin: 0 0 20px; }
+.legend { display: flex; gap: 18px; flex-wrap: wrap; margin-bottom: 18px; color: var(--text-secondary); font-size: 13px; }
+.legend span { display: inline-flex; align-items: center; gap: 6px; }
+.sw { width: 14px; height: 14px; border-radius: 3px; display: inline-block; }
+.cols { display: grid; grid-template-columns: repeat(3, minmax(300px, 1fr)); gap: 16px; }
+.card { background: var(--surface-1); border: 1px solid var(--border); border-radius: 12px; padding: 16px; }
+.card.pick { border: 2px solid var(--pick); }
+.tag { font-size: 12px; font-weight: 600; color: var(--text-secondary); letter-spacing: .04em; text-transform: uppercase; }
+.pickbadge { float: right; font-size: 12px; font-weight: 600; color: var(--surface-1); background: var(--pick); border-radius: 10px; padding: 2px 8px; }
+h2 { font-size: 17px; margin: 4px 0 6px; }
+code.key { display: block; font: 12.5px ui-monospace, SFMono-Regular, Menlo, monospace; background: var(--surface-0); border: 1px solid var(--border); border-radius: 6px; padding: 6px 8px; margin-bottom: 12px; }
+code.key b { color: var(--need); }
+.q { font-size: 12.5px; font-weight: 600; margin: 10px 0 4px; }
+.note { font-size: 12.5px; color: var(--text-secondary); margin: 4px 0 0; min-height: 2.6em; }
+svg.strip { display: block; width: 100%; height: auto; }
+table.score { width: 100%; border-collapse: separate; border-spacing: 0; margin-top: 20px; background: var(--surface-1); border: 1px solid var(--border); border-radius: 12px; overflow: hidden; }
+.score th, .score td { text-align: left; padding: 9px 12px; border-bottom: 1px solid var(--border); font-size: 13px; vertical-align: top; }
+.score tr:last-child td { border-bottom: 0; }
+.score th { font-size: 12px; color: var(--text-secondary); font-weight: 600; background: var(--surface-0); }
+.score td:first-child { font-weight: 600; width: 22%; }
+.st { display: inline-flex; align-items: center; gap: 6px; font-weight: 600; }
+.st i { font-style: normal; width: 18px; height: 18px; border-radius: 50%; display: inline-flex; align-items: center; justify-content: center; color: #fff; font-size: 11px; }
+.st.good i { background: var(--good); } .st.warn i { background: var(--warn); color: #191919; } .st.bad i { background: var(--bad); }
+.st + span { color: var(--text-secondary); display: block; font-size: 12.5px; margin-top: 2px; }
+.verdict { margin-top: 18px; background: var(--surface-1); border-left: 4px solid var(--pick); border-radius: 8px; padding: 12px 16px; font-size: 14px; }
+.verdict b { color: var(--text-primary); }
+</style>
+</head>
+<body>
+<div class="viz-root">
+  <h1>Where to put <code>vShard</code> (virtual shard) in the sort key</h1>
+  <p class="sub">What one query leaf reads inside a metric run. Simplified: 3 namespaces, 8 vShards, and the leaf owns vShards 2–3.</p>
+
+  <div class="legend">
+    <span><i class="sw" style="background:var(--need)"></i>rows the leaf needs</span>
+    <span><i class="sw" style="background:var(--over)"></i>read but not needed (gap merged into the GET)</span>
+    <span><i class="sw" style="background:var(--cell-idle)"></i>rows of the metric, not read</span>
+    <span><i class="sw" style="background:var(--cell-other)"></i>other metrics</span>
+  </div>
+
+  <div class="cols" id="cols"></div>
+
+  <table class="score" id="score"></table>
+
+  <div class="verdict"><b>Keep C (current).</b> It is exact for the common single-namespace query; its cost is extra GETs on cross-namespace queries over large namespaces.
+    Pick <b>B</b> only if cross-namespace queries dominate. <b>A</b> only pays off when each leaf owns about one vShard (N ≈ 2<sup>B</sup>).</div>
+</div>
+
+<script>
+const NS = ["billing", "cart", "search"], VSHARDS = 8, LEAF = [2, 3], WANT_NS = 1;
+
+// Each option lists cells in file order: {ns, v, other?}
+function cellsC() { const c = []; NS.forEach((n, i) => { for (let v = 0; v < VSHARDS; v++) c.push({ ns: i, v }); }); return c; }
+function cellsB() { const c = []; for (let v = 0; v < VSHARDS; v++) NS.forEach((n, i) => c.push({ ns: i, v })); return c; }
+function cellsA() { const c = []; for (let v = 0; v < VSHARDS; v++) { c.push({ other: true, v }); NS.forEach((n, i) => c.push({ ns: i, v })); c.push({ other: true, v }); } return c; }
+
+// state per cell for a query: need / over / idle / other
+function classify(cells, allNs, mergeGaps) {
+  const st = cells.map(c => {
+    if (c.other) return "other";
+    return LEAF.includes(c.v) && (allNs || c.ns === WANT_NS) ? "need" : "idle";
+  });
+  if (mergeGaps) {  // gaps of at most mergeGaps cells between needed cells are read too
+    const idx = st.map((s, i) => s === "need" ? i : -1).filter(i => i >= 0);
+    for (let k = 1; k < idx.length; k++) {
+      const gap = idx[k] - idx[k - 1] - 1;
+      if (gap > 0 && gap <= mergeGaps) for (let i = idx[k - 1] + 1; i < idx[k]; i++) st[i] = "over";
+    }
+  }
+  return st;
+}
+
+const fill = { need: "var(--need)", over: "var(--over)", idle: "var(--cell-idle)", other: "var(--cell-other)" };
+const label = { need: "needed", over: "read, not needed", idle: "not read", other: "other metric" };
+
+function strip(cells, st, groupBy) {
+  const W = 360, gap = 2, n = cells.length, cw = (W - gap * (n - 1)) / n, H = 22;
+  let s = `<svg class="strip" viewBox="0 0 ${W} ${H + 18}" role="img">`;
+  cells.forEach((c, i) => {
+    const x = i * (cw + gap);
+    const who = c.other ? `other metric, vShard ${c.v}` : `ns=${NS[c.ns]}, vShard ${c.v}`;
+    s += `<rect x="${x.toFixed(2)}" y="0" width="${cw.toFixed(2)}" height="${H}" rx="3" fill="${fill[st[i]]}"><title>${who}: ${label[st[i]]}</title></rect>`;
+  });
+  // group labels under the strip
+  let start = 0;
+  for (let i = 1; i <= n; i++) {
+    if (i === n || groupBy(cells[i]) !== groupBy(cells[start])) {
+      const x0 = start * (cw + gap), x1 = (i - 1) * (cw + gap) + cw;
+      s += `<line x1="${x0}" x2="${x1}" y1="${H + 4}" y2="${H + 4}" stroke="var(--text-secondary)" stroke-width="1"/>`;
+      s += `<text x="${(x0 + x1) / 2}" y="${H + 15}" font-size="9.5" text-anchor="middle" fill="var(--text-secondary)">${groupBy(cells[start])}</text>`;
+      start = i;
+    }
+  }
+  return s + "</svg>";
+}
+
+const options = [
+  { tag: "A", name: "vShard first", key: "(ws, <b>vShard</b>, metric, ns, labels)", cells: cellsA(),
+    group: c => "v" + c.v, merge: 0,
+    q1: "2 separate pieces → 2 GETs per window (8 at N = 32)", q2: "2 pieces → 2 GETs per window (8 at N = 32)" },
+  { tag: "B", name: "vShard before ns", key: "(ws, metric, <b>vShard</b>, ns, labels)", cells: cellsB(),
+    group: c => "v" + c.v, merge: 2,
+    q1: "1 GET, but it also reads other namespaces' rows (up to ~100× bytes)", q2: "1 GET, exact" },
+  { tag: "C", name: "vShard after ns", key: "(ws, metric, ns, <b>vShard</b>, labels)", cells: cellsC(), pick: true,
+    group: c => NS[c.ns], merge: 0,
+    q1: "1 GET, exact", q2: "1 piece per namespace → 1 GET each when namespaces are large; small ones merge" },
+];
+
+document.getElementById("cols").innerHTML = options.map(o => {
+  const s1 = classify(o.cells, false, o.merge), s2 = classify(o.cells, true, o.merge);
+  return `<div class="card${o.pick ? " pick" : ""}">
+    ${o.pick ? '<span class="pickbadge">current · recommended</span>' : ""}
+    <div class="tag">Option ${o.tag}</div><h2>${o.name}</h2>
+    <code class="key">${o.key}</code>
+    <div class="q">Q1 · one namespace (<code>_ns_="cart"</code>)</div>
+    ${strip(o.cells, s1, o.group)}
+    <p class="note">${o.q1}</p>
+    <div class="q">Q2 · all namespaces (no <code>_ns_</code>)</div>
+    ${strip(o.cells, s2, o.group)}
+    <p class="note">${o.q2}</p>
+  </div>`;
+}).join("");
+
+const G = (t, d) => `<span class="st good"><i>✓</i>${t}</span><span>${d}</span>`;
+const W = (t, d) => `<span class="st warn"><i>~</i>${t}</span><span>${d}</span>`;
+const B = (t, d) => `<span class="st bad"><i>✕</i>${t}</span><span>${d}</span>`;
+const rows = [
+  ["Q1 · one namespace (common dashboard)", B("Costly", "8 GETs per window"), W("Over-reads", "1 GET, reads every namespace's share"), G("Best", "1 GET, exact bytes")],
+  ["Q2 · all namespaces", B("Costly", "8 GETs per window"), G("Best", "1 GET, exact bytes"), W("More GETs", "1 per large namespace")],
+  ["Q3 · several metrics, one namespace", G("Best", "metrics share GETs"), W("OK", "1 slice per metric"), W("OK", "1 slice per metric")],
+  ["Compression", B("Worst", "metric split 256 ways"), W("Good", "metric kept together"), G("Best", "metric + ns kept together")],
+  ["Row blocks and footers", B("Costly", "tiny blocks, or whole-block over-read"), G("Best", "full blocks, smallest footers"), W("OK", "tiny (ns, vShard) runs get merged")],
+  ["Files per leaf", G("Best", "leaf touches only its own files"), W("OK", "~1 file per metric"), W("OK", "~1 file per metric")],
+];
+document.getElementById("score").innerHTML =
+  `<tr><th>Scorecard</th><th>A · vShard first</th><th>B · vShard before ns</th><th>C · vShard after ns (current)</th></tr>` +
+  rows.map(r => `<tr>${r.map(c => `<td>${c}</td>`).join("")}</tr>`).join("");
+</script>
+</body>
+</html>

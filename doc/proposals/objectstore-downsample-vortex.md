@@ -12,7 +12,7 @@
 2. [Motivation, Requirements, Non-Goals](#2-motivation-requirements-non-goals)
 3. [Decision Log](#3-decision-log)
 4. [Background: Today's Downsample Path](#4-background-todays-downsample-path)
-5. [Query Sharding: Hash Buckets](#5-query-sharding-hash-buckets)
+5. [Query Sharding: Virtual Shards (vShards)](#5-query-sharding-virtual-shards-vshards)
 6. [Data Model: Series Table and Sample Tables](#6-data-model-series-table-and-sample-tables)
 7. [Storage Layout, Manifests and Commit](#7-storage-layout-manifests-and-commit)
 8. [Series File](#8-series-file)
@@ -54,13 +54,13 @@ flowchart LR
   end
   S3 --> RR
   RR -->|"direct ByteBuffers in<br/>FiloDB vector formats"| QE["Query engine (unchanged)"]
-  P["Planner"] -->|"N leaves, each a bucket range"| SH
+  P["Planner"] -->|"N leaves, each a vShard range"| SH
 ```
 
 - **Writer.** A daily Spark job reads one UTC day of raw data from Cassandra. It:
   1. scans the ingestion-time index for the day's part keys;
-  2. computes each series' **colocation hash** (`SeriesHashing` v1, §5.2) and **bucket** (the top B bits);
-  3. sorts all of the day's series by `(ws, metric, ns, bucket, labels)` and plans file boundaries on
+  2. computes each series' **colocation hash** (`SeriesHashing` v1, §5.2) and **vShard** (the top B bits);
+  3. sorts all of the day's series by `(ws, metric, ns, vShard, labels)` and plans file boundaries on
      that sorted run by size only;
   4. downsamples with the existing `BatchDownsampler`;
   5. hands columnar samples to a **Rust writer** over JNI, which writes Vortex files, uploads them and
@@ -79,7 +79,7 @@ flowchart LR
   `List<f64>`). A leaf's series slice is also its row range in every sample file, so no per-series
   offsets are stored.
 - **Reader.** The downsample cluster has **N query shards** (default 32), independent of the raw
-  cluster's ingestion shards. Query shard *k* owns a contiguous bucket range, which is one contiguous row
+  cluster's ingestion shards. Query shard *k* owns a contiguous vShard range, which is one contiguous row
   range per (ws, metric, ns) run. Changing N requires no data rewrite. A Rust reader behind a thin Scala
   shard does the lookup, the fetch and the decode.
 - **Query engine.** Unchanged below `scanPartitions`. The reader hands the JVM one `ReadablePartition`
@@ -108,7 +108,7 @@ flowchart LR
 | REQ-3 | **Evolvable**: new encodings and layouts without architectural change | A new encoding or layout applies to new days, and old and new days mix in one query | Per-file version, encoding set and window config (§18) |
 | REQ-4 | **Readable by Spark, Trino, Flink** and similar engines through thin connectors | Each connector adapts the shared reader library; no format logic in connectors | §17 |
 | REQ-5 | **10 concurrent PromQL queries for one workspace** (large dashboards) | Ten concurrent large-dashboard queries meet the latency SLO, cold and warm | Burst gate (§19); per-pod limits (§14.5); segment cache (§16) |
-| REQ-6 | **Few object-store GETs per cold query** | Cold GETs per query class tracked against a target | Bucket slices (§5), row alignment, bucket-aligned row blocks and window/block-major segments (§10), coalescing (§14.5) |
+| REQ-6 | **Few object-store GETs per cold query** | Cold GETs per query class tracked against a target | vShard slices (§5), row alignment, vShard-aligned row blocks and window/block-major segments (§10), coalescing (§14.5) |
 | REQ-7 | **PUT volume within budget** | PUTs per day per cell modelled | Daily job, a few thousand objects per day per cell (§7.1) |
 | REQ-8 | **Low-latency distributed execution**: cacheable metadata, minimal irrelevant IO, parallel fetch | Latency SLOs per query class | Manifests and tail packs (§7.3), slices (§5.3), segment cache (§16) |
 | REQ-9 | **Time-bucketed**, so expired data is a cheap delete | Expiry needs no rewrite and no full-bucket listing | Per-day manifests, per-resolution files, tag-based lifecycle rules (§7.2) |
@@ -119,7 +119,7 @@ flowchart LR
 | REQ-14 | **Bounded memory and IO per query**, failing fast before bulk IO | Every limit check rejects before the IO it claims to precede | G0–G8 (§15) |
 | REQ-15 | **Repeated queries served from local disk** | Repeat loads of a cached dashboard issue ≈ 0 S3 GETs | Segment cache (§16) |
 | REQ-16 | **No query engine changes below `scanPartitions`** | Range functions and transformers run unchanged | Handoff in FiloDB vector formats (§13.4) |
-| REQ-17 | **Elastic query parallelism** | Changing N needs no data rewrite and gives identical results | Bucket ranges (§5) |
+| REQ-17 | **Elastic query parallelism** | Changing N needs no data rewrite and gives identical results | vShard ranges (§5) |
 | REQ-18 | **A clean, versioned series hash** | Job, reader and planner agree on checked-in test vectors | `SeriesHashing` v1, one Rust implementation (§5.2) |
 | REQ-19 | **One implementation of the format** | Writer, reader and external connectors share one Rust library | §13 |
 
@@ -142,18 +142,18 @@ flowchart LR
 | V-D4 | One **series file** per file set, shared by all resolutions. A file set covers one contiguous range of the day's sort key. | Proposed |
 | V-D5 | One **sample file per resolution** per file set, so each resolution has its own TTL. It holds every window and only the schemas present in the file. | Proposed |
 | V-D6 | **Row-aligned files**: row *i* of every sample file is row *i* of the series file. Series with no data at a resolution get null rows. The series file holds no per-resolution columns. | Proposed |
-| V-D7 | **Row blocks cut at bucket boundaries** (bounded by min/max samples per block) and **window-major, block-major segment order** (§10) | Proposed; feasibility is spike V-S2 |
+| V-D7 | **Row blocks cut at vShard boundaries** (bounded by min/max samples per block) and **window-major, block-major segment order** (§10) | Proposed; feasibility is spike V-S2 |
 | V-D8 | **Rust owns writer, reader, segment cache, S3 client and `SeriesHashing`.** Scala keeps Spark orchestration, `BatchDownsampler`, the shard, the planner and the query engine. | Proposed |
 | V-D9 | The reader hands samples to the JVM as **direct ByteBuffers in existing uncompressed FiloDB vector formats**, with synthesized chunk infos (§13.4) | Proposed |
 | V-D10 | An absent label is **missing** in the Variant; a present empty value is `""` | Proposed |
 | V-D11 | Every file and manifest entry records the **format version, Vortex version and encoding set** | Proposed |
-| V-D12 | **Query shards decoupled from ingestion shards.** Work is divided by buckets of the DS-owned colocation hash; no ingestion hash is stored or reproduced. | Proposed |
-| V-D13 | Sort key `(ws, metric, ns, bucket, canonicalLabels)`; `bucket = colocHash >>> (64 − B)`. Metric precedes namespace because `_ns_` is optional in cross-namespace queries (§5.3). | Proposed |
-| V-D14 | **N = 32** query shards, **B = 8** bucket bits (up to 256 query shards without a rewrite) | Proposed |
+| V-D12 | **Query shards decoupled from ingestion shards.** Work is divided by vShards of the DS-owned colocation hash; no ingestion hash is stored or reproduced. | Proposed |
+| V-D13 | Sort key `(ws, metric, ns, vShard, canonicalLabels)`; `vShard = colocHash >>> (64 − B)`. Metric precedes namespace because `_ns_` is optional in cross-namespace queries (§5.3). | Proposed |
+| V-D14 | **N = 32** query shards, **B = 8** vShard bits (up to 256 query shards without a rewrite) | Proposed |
 | V-D15 | **Full fan-out**: every query goes to all N query shards; target-schema queries go to one | Proposed |
 | V-D16 | **3 windows per day (8h)** by default, configurable per resolution (any divisor of 24h) | Proposed |
 | V-D17 | Job runs **once a day**; atomic per-day commit through a `CURRENT` pointer | Proposed |
-| V-D18 | **Files per workspace, cut by size within it.** Every file belongs to one workspace. Within a workspace, the sorted run is split into file sets of about `target-file-bytes`, preferring metric boundaries, then (metric, ns), then bucket boundaries. Files span namespaces; there are no per-namespace files. Zones with min/max statistics and a sparse sort-key index prune within a file (§8.5). One bucket per region. | Proposed |
+| V-D18 | **Files per workspace, cut by size within it.** Every file belongs to one workspace. Within a workspace, the sorted run is split into file sets of about `target-file-bytes`, preferring metric boundaries, then (metric, ns), then vShard boundaries. Files span namespaces; there are no per-namespace files. Zones with min/max statistics and a sparse sort-key index prune within a file (§8.5). One bucket per region. | Proposed |
 | V-D19 | **Metadata queries return empty** on this store in v1 | Proposed |
 | V-D20 | **Retention is configuration**: TTLs per resolution; queries bounded by per-query limits including a GET budget | Proposed |
 | V-D21 | **Read-through segment cache on local disk**, partitioned by shard affinity | Proposed |
@@ -192,14 +192,15 @@ Facts that shape this design (citations in the appendix):
 
 ---
 
-## 5. Query Sharding: Hash Buckets
+## 5. Query Sharding: Virtual Shards (vShards)
 
 ### 5.1 Principle
 
 - The **raw cluster** keeps its ingestion shards. The **downsample cluster** has its own **N query
   shards** (default 32) and its own pod count.
-- No shard number is stored. Every series carries a **colocation hash** and a **bucket** derived from
-  it, which places it in a fixed bucket space of 2^B buckets.
+- No shard number is stored. Every series carries a **colocation hash** and a **virtual shard
+  (vShard)** derived from it: one of a fixed space of 2^B vShards (256 at B = 8). vShards are fixed per
+  day; each of the N query shards owns a contiguous range of them, so N can change without moving data.
 - **The store owns its hash.** Ingestion hashes aren't reused. `SeriesHashing` is shared only by the
   writer (which stores it), the reader, and the planner (which recomputes it for target-schema routing).
   There is one implementation, in Rust; Scala calls it through JNI (§13.3).
@@ -218,7 +219,7 @@ canonical(S) = concat over k in S, sorted by unsigned UTF-8 bytes of k:
                  uvarint(len(k)) ‖ k ‖ uvarint(len(v)) ‖ v          // v = L(k) as UTF-8
 
 colocHash = XXH64(canonical(colocLabels(L)), seed = 0x46494C4F44535631)   // "FILODSV1"
-bucket    = colocHash >>> (64 − B)                                         // B = 8 → 256 buckets
+vShard    = colocHash >>> (64 − B)                                         // B = 8 → 256 vShards
 ```
 
 - **Keys and values** are both hashed, in **canonical order**, with an **unambiguous** length-prefixed
@@ -226,29 +227,29 @@ bucket    = colocHash >>> (64 − B)                                         // 
   bits make the top B bits directly usable. It is language-independent and reimplementable from this
   spec.
 - **Colocation semantics:**
-  - **Target schema.** Series with equal values for `{_ws_, _ns_} ∪ T` share a bucket, so they land on
+  - **Target schema.** Series with equal values for `{_ws_, _ns_} ∪ T` share a vShard, so they land on
     the same query shard for every N, and joins and aggregations across them need no shuffle.
   - **Histogram buckets.** Without a target schema, `le` is excluded, so all buckets of a Prometheus
-    histogram share a bucket and leaf-level `histogram_quantile` stays correct. `excludedLabels` is
+    histogram share a vShard and leaf-level `histogram_quantile` stays correct. `excludedLabels` is
     dataset config, recorded per day.
 - **Versioning.** The hash version is recorded per day (§7.3). A future v2 applies to new days only.
   A version change inside a query range is handled like a target-schema change (§5.5).
 
-### 5.3 Layout: one sorted run per day, bucket inside each (ws, metric, ns) run
+### 5.3 Layout: one sorted run per day, vShard inside each (ws, metric, ns) run
 
 ```
-sort key: (ws, metric, ns, bucket, canonicalLabels)
+sort key: (ws, metric, ns, vShard, canonicalLabels)
 
 day D, all series in sort order; a new file at every ws boundary, and by size within a ws:
   │ ws=acme f0 ─────────────────────────────│ ws=acme f1 ────────────────────│ ws=beta f2 ──── …
   │ metric=cpu … metric=http_requests …………… │ … http_requests │ latency …     │ metric=cpu …
-                                            ↑ size cut at a bucket boundary   ↑ ws boundary: always a cut
+                                            ↑ size cut at a vShard boundary   ↑ ws boundary: always a cut
 
 inside one metric run:
   metric = http_requests ─────────────────────────────────────────────────────────────────────────
-    ns = billing: bucket 0 … 255 │ ns = cart: bucket 0 0 1 … 7 │ 8 … 15 │ … │ 248 … 255 │ ns = search: …
-                                               └ q-shard 0 ┘ └ q-shard 1 ┘   └ q-shard 31 ┘   (N = 32: 8 buckets/shard)
-    within a bucket: rows sorted by canonical labels
+    ns = billing: vShard 0 … 255 │ ns = cart: vShard 0 0 1 … 7 │ 8 … 15 │ … │ 248 … 255 │ ns = search: …
+                                               └ q-shard 0 ┘ └ q-shard 1 ┘   └ q-shard 31 ┘   (N = 32: 8 vShards/shard)
+    within a vShard: rows sorted by canonical labels
 ```
 
 - **Why metric before namespace.** `_ns_` is optional in queries: cross-namespace queries such as
@@ -265,59 +266,59 @@ inside one metric run:
   boundaries stay file boundaries, which keeps tenants' bytes apart, makes deleting a workspace a file
   delete, and keeps label promotion per workspace (§8.3).
 
-- Query shard *k* of N (N = 2^n ≤ 2^B) owns buckets `[k·2^(B−n), (k+1)·2^(B−n))`. That is one
+- Query shard *k* of N (N = 2^n ≤ 2^B) owns vShards `[k·2^(B−n), (k+1)·2^(B−n))`. That is one
   contiguous series row range per (ws, metric, ns) run. Sample files are row-aligned with the series
   file, so it is the same row range in every sample file.
-- **A large run split across files** is cut at a bucket boundary, so each file holds a bucket sub-range
-  of it. A leaf skips files whose key range lies outside its buckets, so it still reads about one file
+- **A large run split across files** is cut at a vShard boundary, so each file holds a vShard sub-range
+  of it. A leaf skips files whose key range lies outside its vShards, so it still reads about one file
   per run.
 - **Changing N** is a planner and cluster configuration change; no data is rewritten.
-- If N > 2^B for old days with a smaller B, shards share buckets and the reader adds a per-row check on
+- If N > 2^B for old days with a smaller B, shards share vShards and the reader adds a per-row check on
   the next bits of `coloc_hash`. That's slower but correct. B is recorded per day.
 
 **Finding a shard's slice (no per-row hashing).** For each file that survives key-range pruning:
 1. **Zones**: binary search on the file's sparse sort-key index (§8.5) gives the zones that can hold
-   `(ws, metric)`, narrowed by `_ns_` and the bucket range when the index entries allow it.
+   `(ws, metric)`, narrowed by `_ns_` and the vShard range when the index entries allow it.
 2. **Metric run rows**: within those zones, the run ends of the sorted, run-end-encoded `metric` column
    give `[runFrom, runTo)`.
 3. **Namespace sub-runs**: `ns` is run-end encoded within the metric run. An `_ns_` Equals/In keeps the
    matching sub-runs; a regex is evaluated once per distinct ns value; no `_ns_` filter keeps all of
    them.
-4. **Bucket range in each sub-run**: `bucket` is run-end encoded with at most 2^B runs per
+4. **vShard range in each sub-run**: `vShard` is run-end encoded with at most 2^B runs per
    (ws, metric, ns), so the run ends give `[rowFrom, rowTo)` directly.
 5. **Remaining label filters**, and later sample fetches, are evaluated only within those row ranges.
 
-Without the bucket in the sort key, every shard would read all of a run's labels, evaluate a hash per
+Without the vShard in the sort key, every shard would read all of a run's labels, evaluate a hash per
 row, and fetch samples scattered across the whole run.
 
 ### 5.4 Fan-out and leaf routing
 
 ```
-leaf i (0 ≤ i < N) covers query shard i  →  buckets [i·2^(B−n), (i+1)·2^(B−n))  →  executes on shard i's owner
+leaf i (0 ≤ i < N) covers query shard i  →  vShards [i·2^(B−n), (i+1)·2^(B−n))  →  executes on shard i's owner
 ```
 
 - **Full fan-out (V-D15).** Every query goes to all N query shards, as raw queries go to all ingestion
   shards today. The only narrowing is target-schema single-leaf routing (§5.5).
 - **Any pod can read any file.** Shard ownership only gives cache affinity. Ownership and failover use
   `ShardMapper` as today, with N shards.
-- **Leaf plan.** `MultiSchemaPartitionsExec` gains `bucketRange: Option[(Int, Int)]`, serialized in
+- **Leaf plan.** `MultiSchemaPartitionsExec` gains `vShardRange: Option[(Int, Int)]`, serialized in
   `ProtoConverters`, with the executing shard as its `shard`. The Cassandra path ignores it. A range
   wider than one shard is allowed, which leaves room for range-aware fan-out (V-O7).
 
 ### 5.5 Target schema
 
 - **Single-leaf routing.** When a query pins every label of `{_ws_, _ns_} ∪ T` with Equals, the planner
-  computes `colocHash` and the bucket with `SeriesHashing`, using the hash version recorded for the days
-  in range, and dispatches one leaf to that bucket's shard.
+  computes `colocHash` and the vShard with `SeriesHashing`, using the hash version recorded for the days
+  in range, and dispatches one leaf to that vShard's shard.
 - **The job records the target schema used** per (ws, ns) per day in the manifest's `NsInfo` table
   (§7.3), loading the same time-versioned target-schema provider as the planner.
 - **A target-schema or hash-version change inside a query's range** can move a series to another
-  bucket between days, which would split it across leaves and give wrong window results at the
+  vShard between days, which would split it across leaves and give wrong window results at the
   boundary. The planner **splits the query in time at each change point** and stitches the segments
   with `StitchRvsExec`, handling lookback as `LongTimeRangePlanner` does at the raw/DS boundary. Changes
   are rare. To verify: how the raw cluster handles the same case today (V-O10).
-- **Known risk: bucket skew.** A coarse target schema on a large metric puts all of it in one bucket
-  and one query shard, however large N is. A bucket-size histogram tracks this (V-O11).
+- **Known risk: vShard skew.** A coarse target schema on a large metric puts all of it in one vShard
+  and one query shard, however large N is. A vShard-size histogram tracks this (V-O11).
 
 ### 5.6 Choosing N (V-D14)
 
@@ -337,7 +338,7 @@ Start at N = 32, B = 8. N can change later without rewriting data; raising B for
 series file (one per file set, per day)         sample file (one per resolution, row-aligned with the series file)
 row i = one series                              row i = the same series
 ┌───────────────────────────────────────┐       ┌───────────────────────────────────────────────────────────────┐
-│ row ws ns metric bucket coloc_hash    │       │ count section:  n_w0  n_w1  n_w2                              │
+│ row ws ns metric vShard coloc_hash    │       │ count section:  n_w0  n_w1  n_w2                              │
 │ labels… schema min_ts max_ts          │  ⇔    │ w0: { ts: List<i64>,                                          │
 │                                       │       │       ds-gauge:     { min, max, sum, count, avg: List<f64> }, │
 │                                       │       │       prom-counter: { last: List<f64> }, … }                  │
@@ -379,7 +380,7 @@ Downsample schemas (from `filodb-defaults.conf`):
 
 ## 7. Storage Layout, Manifests and Commit
 
-### 7.1 Bucket, prefixes, files
+### 7.1 vShard, prefixes, files
 
 S3 throttles requests per key prefix and splits prefixes into new partitions only as load grows, which
 takes 30–60 minutes per split. A Hive-style layout (`day=D/ws=…/…`) puts every file a query reads under
@@ -423,8 +424,8 @@ s3://filodb-ds-<cell>-<region>/<root>/<dataset>/            (one bucket per regi
   bootstrap and debugging simple.
 - **Paths are deterministic.** A retried task rewrites the same keys, and the manifest is the only
   index, so readers never derive or list paths.
-- **No shard in paths or files.** A file holds a sort-key range: all 2^B buckets of the runs it holds
-  whole, and a bucket sub-range of a run that was cut at a file boundary.
+- **No shard in paths or files.** A file holds a sort-key range: all 2^B vShards of the runs it holds
+  whole, and a vShard sub-range of a run that was cut at a file boundary.
 - **Files are per workspace**, so a single-ws query never reads another workspace's bytes. Deleting a
   workspace means deleting the files its manifest entries list, not a prefix delete.
 - **Paths use URL-safe escaping** of ws values.
@@ -490,7 +491,7 @@ message SampleFile {                                                // one per r
   bytes contentDigest = 11;                                         // logical digest of the file's data (§12.6.3)
 }
 message SeriesRef  { string path = 1; string generation = 2; uint64 rowCount = 3; bytes contentDigest = 4; }
-message SortKey    { string ws = 1; string metric = 2; string ns = 3; uint32 bucket = 4; }   // prefix of the sort key
+message SortKey    { string ws = 1; string metric = 2; string ns = 3; uint32 vShard = 4; }   // prefix of the sort key
 message FileEntry {                                                 // one per file set, sorted by firstKey
   uint32 index = 1; uint32 part = 2;                                // part > 0 only after a hard-cap spill (§12.4)
   string seriesPath = 3; FileTail seriesTail = 4; repeated SampleFile samples = 5;
@@ -511,7 +512,7 @@ message DayManifest {
   string dataset = 1; string day = 2; string generation = 3;
   uint32 formatVersion = 4; string container = 5; string vortexVersion = 6;   // V-D11
   repeated string encodingSet = 7;                                             // allowed encodings used
-  uint32 bucketBits = 8; map<string, uint32> windowsPerRes = 9;
+  uint32 vShardBits = 8; map<string, uint32> windowsPerRes = 9;
   uint32 hashVersion = 10; repeated string hashExcludedLabels = 11;            // §5.2
   repeated FileEntry files = 12; repeated NsInfo namespaces = 13;
   uint64 createdAtMs = 14; string previousGeneration = 15;                     // §12.6.2
@@ -528,7 +529,7 @@ message RerunInfo { string reason = 1; bool forced = 2; string rewriteFormat = 3
   can touch any file.
 - **File lookup.** `files` is sorted by key range and the ranges don't overlap. A query binary-searches
   `wsSections` for its workspace, then that workspace's files with the bound it can derive from its
-  filters: `(metric)` or `(metric, ns)`, plus the leaf's bucket range when a file's first and last keys
+  filters: `(metric)` or `(metric, ns)`, plus the leaf's vShard range when a file's first and last keys
   share the same run. Typically one or two files match per (ws, metric). `WsSection` offsets allow
   ws-only range reads of the tail pack.
 - **`NsInfo`** carries per-namespace statistics (for G1, range-aware fan-out V-O7 and operators) and
@@ -578,8 +579,8 @@ sequenceDiagram
 | `ws` | Utf8 | Constant (files are per ws) | Part key |
 | `metric` | Utf8 | Dict, run-end on codes (sorted) | Sort key; metric-run lookup |
 | `ns` | Utf8 | Dict + run-end (sorted within each metric run) | Sort key; namespace sub-run lookup; part key |
-| `bucket` | u16 | Run-end (≤ 2^B runs per (ws, metric, ns)) | Slice location (§5.3) |
-| `coloc_hash` | u64 | Flat | Per-row fallback when N > 2^B; re-bucketing |
+| `vShard` | u16 | Run-end (≤ 2^B runs per (ws, metric, ns)) | Slice location (§5.3) |
+| `coloc_hash` | u64 | Flat | Per-row fallback when N > 2^B; reassigning vShards |
 | `labels` | **Variant** (Vortex `ParquetVariant`), shredded (§8.2) | Per child, see §8.2 | All other labels |
 | `schema` | u16 | Dict / run-end | Downsample schema ID |
 | `min_ts`, `max_ts` | i64 | FastLanes delta / FoR + bit-packing | First and last sample in the day; time filter |
@@ -589,7 +590,7 @@ sequenceDiagram
 - **No per-resolution columns.** Because sample files are row-aligned (V-D6), the series file holds
   nothing about resolutions, windows or sample positions. Adding, backfilling or expiring a resolution
   never touches it.
-- **Row blocks.** Series files are cut into row blocks of 4k–64k rows, at bucket boundaries where
+- **Row blocks.** Series files are cut into row blocks of 4k–64k rows, at vShard boundaries where
   possible (§10). Each row block is a zone (§8.5).
 - **Bloom filters.** Vortex has no documented bloom filter layout, though a `vortex-index` crate exists
   (V-O5). Until that's resolved, high-NDV Equals filters rely on dictionary checks within the slice.
@@ -652,7 +653,7 @@ trait LabelPromotionProvider {
 final case class PromotedLabel(name: String,
                                weight: Double,                     // relative filter value
                                namespaces: Option[Set[String]],    // None = all namespaces of the ws
-                               metrics: Option[Set[String]])       // hint for future intra-bucket sort labels
+                               metrics: Option[Set[String]])       // hint for future intra-vShard sort labels
 ```
 
 | Implementation | Source |
@@ -689,10 +690,10 @@ inside a file must therefore be cheap and must not read the key columns of the w
   (§10), wrapped in a `zoned` layout that keeps per-zone statistics for every column: min, max, null
   count, and for dictionary columns the zone's distinct-count.
 - **Sparse sort-key index.** The writer also records, per zone, the sort-key prefix `(metric, ns,
-  bucket)` of its **first and last row**. Because the file is sorted, these entries are ordered, unlike
-  per-column min/max of `ns` or `bucket` in a zone that spans a metric or ns boundary. A lookup
+  vShard)` of its **first and last row**. Because the file is sorted, these entries are ordered, unlike
+  per-column min/max of `ns` or `vShard` in a zone that spans a metric or ns boundary. A lookup
   binary-searches them to get the zones that can hold the metric, narrowed by `_ns_` and the leaf's
-  bucket range. At 4k–64k rows per zone, the index is a few hundred entries per file.
+  vShard range. At 4k–64k rows per zone, the index is a few hundred entries per file.
 - **Column zone maps** prune the remaining zones for other predicates: `min_ts`/`max_ts` for the time
   range, and shredded `typed_value` min/max for Equals/In on promoted labels (valid for skipping, §8.2).
   Sample files keep zone maps on the count section, which tightens the G3 bound (§15).
@@ -793,24 +794,24 @@ Terms: a **row block** is a contiguous range of rows that the writer compresses 
 chunk). Each column of a block is stored as one or more **segments**, the unit Vortex reads. "Chunk"
 in FiloDB's own sense (a `ChunkSet`) appears only in the JVM handoff (§13.4).
 
-A leaf's slice is one contiguous row range per (ws, metric, ns) run: its buckets (§5.3). Row alignment
+A leaf's slice is one contiguous row range per (ws, metric, ns) run: its vShards (§5.3). Row alignment
 makes it
 the same row range in the series file and in every sample file. Three writer rules keep a slice at
 about one GET per window and few wasted bytes.
 
-**Rule 1: row blocks cut at bucket boundaries (V-D7).**
-- Within each (ws, metric, ns) run, the writer cuts row blocks at bucket boundaries. In sample files it
+**Rule 1: row blocks cut at vShard boundaries (V-D7).**
+- Within each (ws, metric, ns) run, the writer cuts row blocks at vShard boundaries. In sample files it
   merges
-  small buckets until a block holds `min-block-samples` and splits large buckets at
+  small vShards until a block holds `min-block-samples` and splits large vShards at
   `max-block-samples`. Series files use `min-block-rows` / `max-block-rows`.
-- Every leaf slice is a union of whole buckets for any N ≤ 2^B, so slice edges fall on block edges
-  wherever buckets are at least the minimum size. Edge over-read is then zero, whatever N is.
+- Every leaf slice is a union of whole vShards for any N ≤ 2^B, so slice edges fall on block edges
+  wherever vShards are at least the minimum size. Edge over-read is then zero, whatever N is.
 - Small runs are merged with their neighbours, across ns or metric boundaries, until a block reaches
   the minimum size. Such a block is read by every leaf that touches any of its runs. That is bounded by
   the minimum size and small by definition, and the zone's key-index entries (§8.5) still let leaves
   skip it when none of its runs match.
 - File cuts (§12.2) always fall on block boundaries.
-- This doesn't tie the layout to N: blocks follow buckets, which are fixed, not query-shard boundaries.
+- This doesn't tie the layout to N: blocks follow vShards, which are fixed, not query-shard boundaries.
 - Block boundaries are chosen per file and per window section. They don't need to match across files,
   because every file is addressed by rows.
 
@@ -860,8 +861,8 @@ Placeholder. This section will be designed in the next iteration.
   file and referenced by ID. In sample files the column is `List<filodb.histogram>` per series per
   window, like the other value lists. Exponential histograms (`otel-exp-delta-histogram`) get their own type
   (`scale`, `zero_count`, positive and negative offset plus counts).
-- **Physical encoding.** Expected to be a **custom Rust encoding**, e.g. delta across time per bucket
-  plus delta across buckets, then bit-packing. That is the native counterpart of FiloDB's 2D-delta and
+- **Physical encoding.** Expected to be a **custom Rust encoding**, e.g. delta across time per vShard
+  plus delta across vShards, then bit-packing. That is the native counterpart of FiloDB's 2D-delta and
   section-delta formats (`WireFormat.scala`: `SUBTYPE_H_2DDELTA`, `SUBTYPE_H_SECTDELTA`). First, measure
   built-in cascades on a transposed or flattened layout.
 - **Interop trade-off (V-O8).** Files with a custom encoding need FiloDB's encoding plugin. Options: an
@@ -880,7 +881,7 @@ Placeholder. This section will be designed in the next iteration.
 flowchart TB
   subgraph S1["Stage 1 - index scan, per token split"]
     A1["scan ingestion_time_index for day D"] --> A2["distinct part keys"]
-    A2 --> A3["decode labels, schema, ws, ns, metric,<br/>colocHash + bucket via SeriesHashing,<br/>allow/block + per-series guardrails"]
+    A2 --> A3["decode labels, schema, ws, ns, metric,<br/>colocHash + vShard via SeriesHashing,<br/>allow/block + per-series guardrails"]
   end
   subgraph S2["Stage 2 - plan, on part keys only"]
     B1["group by ws, metric, ns: series count,<br/>est. bytes; per ws, ns: label-name counts"] --> B2["file plan: size-only cuts<br/>on the sorted key range, shredded labels"]
@@ -918,15 +919,15 @@ Only part keys (~0.2–1 KB each) are shuffled. Raw chunks are read once, by the
     the driver walks its (metric, ns) groups in sort order, accumulating estimated file-set bytes
     (series plus every resolution). Once the total reaches `target-file-bytes` it cuts, preferring,
     within `cut-slack` (default ±20%) of the target: a metric boundary, then a (metric, ns) boundary.
-    A run larger than what remains is cut at a bucket boundary, using per-bucket counts for that run.
+    A run larger than what remains is cut at a vShard boundary, using per-vShard counts for that run.
     No rule starts a file per namespace. A small workspace gets one small file set.
   - **Group count.** One stats row per (ws, metric, ns), on the order of 10⁵–10⁶ per day, small enough
-    to collect on the driver; per-bucket counts are collected only for runs larger than the target.
+    to collect on the driver; per-vShard counts are collected only for runs larger than the target.
   - **Shredded labels** per file, from the promotion provider snapshot plus always-shredded and
     coverage keys (§8.3).
   - The plan is broadcast as an ordered list of cut keys plus `FileSpec` per file.
 - **Stage 3.** Range-partitions part keys by the planned cuts (one Spark partition per file set) and
-  sorts within each by `(ws, metric, ns, bucket, canonicalLabels)` (unsigned byte compare). The order is
+  sorts within each by `(ws, metric, ns, vShard, canonicalLabels)` (unsigned byte compare). The order is
   total and deterministic, has no secondary sort labels, and is stable across days as long as
   `colocHash` is.
 - **Writer parallelism.** Each file set is written by one task, so the number of file sets per day is
@@ -955,9 +956,9 @@ Only part keys (~0.2–1 KB each) are shuffled. Raw chunks are read once, by the
 | More label names than `max-shredded-labels` | Normal: the rest go to the residual |
 | Series has > 128 labels, a value > 4 KiB, or > 16 KiB of labels | **Not downsampled.** `ds_series_rejected{reason}` plus a `_rejects/` entry |
 | Rebuilt part key ≠ original | Counted, sampled and written anyway during vetting; can be made fatal |
-| Estimate wrong: file set exceeds `max-file-bytes` or `max-series-per-file` | Spill to the next part at a bucket boundary; series and sample files spill together; the manifest records both parts' key ranges |
+| Estimate wrong: file set exceeds `max-file-bytes` or `max-series-per-file` | Spill to the next part at a vShard boundary; series and sample files spill together; the manifest records both parts' key ranges |
 | A sample file's row count ≠ the series file's, or a value list's length ≠ its `ts` list | **Fatal for the file set**; the task fails and retries |
-| A bucket's share of a (ws, metric, ns) run's rows far above 1/2^B | `ds_bucket_skew` metric and a job-report entry |
+| A vShard's share of a (ws, metric, ns) run's rows far above 1/2^B | `ds_vshard_skew` metric and a job-report entry |
 
 ### 12.5 Schedule
 
@@ -986,7 +987,7 @@ speculative execution is off. This section covers reruns of a whole day.
 |---|---|---|
 | Inputs expired | `_ingestion_time_index` (3-day TTL) or raw retention gone: a rerun finds no or partial part keys | Input check and shrink guard |
 | Late data | Samples ingested after the first run | Committed, with a diff report |
-| Config drift | New window count, encoding set, bucket bits, hash version, Vortex version, shredding limits, guardrails, allow/block lists | Recorded settings reused |
+| Config drift | New window count, encoding set, vShard bits, hash version, Vortex version, shredding limits, guardrails, allow/block lists | Recorded settings reused |
 | Concurrent runs | Two runs of the same day racing to swap `CURRENT` | Per-day lease, conditional swap |
 | Backfilled resolutions | A 1h file aligned with the old series file loses row alignment if the rerun changes series rows | Alignment check at commit |
 | Byte-level nondeterminism | The Vortex compressor may pick encodings by sampling, so equal data can produce different bytes | Logical digests, not bytes (§12.6.3) |
@@ -1106,7 +1107,7 @@ sequenceDiagram
 
 | Call | Notes |
 |---|---|
-| `lookupAsync(filters, start, end, bucketRange, limits, callback)` → request id | Prunes days and files, locates slices, evaluates filters, aligns series across days, runs G0–G5 and G8. Completes with series labels (compact bytes), estimates and a scan handle. |
+| `lookupAsync(filters, start, end, vShardRange, limits, callback)` → request id | Prunes days and files, locates slices, evaluates filters, aligns series across days, runs G0–G5 and G8. Completes with series labels (compact bytes), estimates and a scan handle. |
 | `nextBatch(scan, maxSeries, callback)` | Fetches row ranges through the segment cache, decodes, and returns a batch: a metadata byte array plus direct buffers |
 | `release(scan)`, `cancel(requestId)` | Unpins buffers; cancels in-flight GETs (G7) |
 | `seriesHash(labels, targetSchema)` | Used by the planner for target-schema routing (one implementation) |
@@ -1179,7 +1180,7 @@ classDiagram
 |---|---|---|---|
 | Readiness, resolution choice, stats, limit policy, `makePagedPartition` | ✓ | | |
 | Index bootstrap and refresh | | Lucene from Cassandra | Day manifests and tail packs |
-| `lookupPartitionsAsync` | | Lucene records | `lookupAsync` → `storeHandle` + `bucketRange` |
+| `lookupPartitionsAsync` | | Lucene records | `lookupAsync` → `storeHandle` + `vShardRange` |
 | `scanPartitions` | | Per-series reads | `nextBatch` stream |
 | Metadata queries | | ✓ | Empty in v1 (V-D19) |
 
@@ -1187,7 +1188,7 @@ classDiagram
   read-only trait with a Lucene adapter; `ChunkSource.lookupPartitionsAsync` with a default that wraps
   the sync method; `PartLookupResult.storeHandle: Option[StoreLookupHandle]`, which is node-local and
   excluded from protobuf. If a plan is deserialized elsewhere, the shard redoes the lookup from the
-  filters and the bucket range (V-O13).
+  filters and the vShard range (V-O13).
 - **Wiring.** `VortexDownsampledTSStoreFactory` is selected by `filodb.store-factory`. The DS dataset
   config gets its own `num-shards`, independent of raw.
 
@@ -1204,16 +1205,16 @@ classDiagram
 
 ```mermaid
 sequenceDiagram
-  participant L as Leaf (bucketRange)
+  participant L as Leaf (vShardRange)
   participant Sh as Scala shard
   participant R as Rust reader
   participant S3
   participant QE as Query engine
-  L->>Sh: lookupPartitionsAsync(filters, start, end, bucketRange)
+  L->>Sh: lookupPartitionsAsync(filters, start, end, vShardRange)
   Sh->>R: lookupAsync
-  R->>R: days, file key ranges: prune by ws, metric, ns, bucket range, time, labels
+  R->>R: days, file key ranges: prune by ws, metric, ns, vShard range, time, labels
   R->>R: G0-G1
-  R->>R: series file: key index → zones, then metric, ns and bucket runs → slice
+  R->>R: series file: key index → zones, then metric, ns and vShard runs → slice
   R->>S3: segment misses (coalesced, parallel)
   R->>R: label filters in slice, G2, G3 bound from footers (count section if needed), align days, G5, G4, G8
   R-->>Sh: labels + estimates + scan handle
@@ -1233,15 +1234,15 @@ sequenceDiagram
    the sections. No `_ws_` filter: all sections, bounded by `max-files-per-query`.
 2. **Files by key range** within each workspace, with the tightest bound the filters give: metric Equals
    → `(metric)`; plus `_ns_` Equals/In → `(metric, ns)`; metric regex → the ranges of the matching
-   values, or all of the workspace's files. The leaf's bucket range skips files that hold only other
-   buckets of a split run. `_ns_` is optional throughout: without it the whole metric run is selected,
+   values, or all of the workspace's files. The leaf's vShard range skips files that hold only other
+   vShards of a split run. `_ns_` is optional throughout: without it the whole metric run is selected,
    across namespaces.
 3. **File pruning:** time overlap and the file's key catalog in `filodb.meta` (an Equals on a key absent
    from the file means no match).
 4. **Zones:** the sparse sort-key index, then column zone maps (`min_ts`/`max_ts`, shredded
    `typed_value` min/max), keep only zones that can match (§8.5).
 5. **Slice:** within those zones, the metric run, then the namespace sub-runs matching `_ns_` (all of
-   them when `_ns_` is absent), then the bucket range within each (§5.3).
+   them when `_ns_` is absent), then the vShard range within each (§5.3).
 5. **Filters on shredded keys** run on the key's `typed_value` dictionary within the slice:
    Equals/In by dictionary lookup; regex on dictionary entries, memoized, reusing the existing Rust
    regex handling in `filodb_core`; NotEquals/NotRegex as complements; `k=""` matches rows where the key
@@ -1255,7 +1256,7 @@ sequenceDiagram
 
 - **Alignment.** Rust hash-joins series across days on canonical label bytes: a map from labels to
   series ID, plus a per-day array of `(seriesRow, seriesId)` in file order. The distinct count is
-  checked as entries are added (G5). Series are emitted in sort-key order. All days share one bucketing
+  checked as entries are added (G5). Series are emitted in sort-key order. All days share one vShard assignment
   within a planned time segment (§5.5), so each day's rows are consumed in ascending order.
 - **Concatenation.** Days don't overlap in time, so a series' chunk sets are concatenated with no merge.
   One partition per (series, day) would produce duplicate range-vector keys and wrong window results
@@ -1281,7 +1282,7 @@ disabled. The series files' dictionaries already contain what a later iteration 
 ### 14.7 Scan walkthrough across the JNI bridge
 
 **Example.** `sum(rate(http_requests_total{_ws_="acme",_ns_="checkout"}[5m]))` over 7 days, with
-N = 32. The planner dispatches 32 leaves; this follows **leaf 5**, which owns buckets `[40, 48)` and runs
+N = 32. The planner dispatches 32 leaves; this follows **leaf 5**, which owns vShards `[40, 48)` and runs
 on shard 5's owner.
 
 **Threads**
@@ -1320,17 +1321,17 @@ query session close ──► release(handle)                 frees batch memory
 **1. Lookup request.**
 - The Scala bridge encodes the column filters with the existing binary filter format. `TantivyQueryBuilder`
   (`PartKeyTantivyIndex.scala`) builds it, and the Rust query parser in `filodb_core` decodes it.
-- Filters, time range, bucket range `[40, 48)`, resolution and limits go to `lookupAsync` in one request
+- Filters, time range, vShard range `[40, 48)`, resolution and limits go to `lookupAsync` in one request
   buffer. The call only queues the work on tokio and returns a request id.
 
 **2. Lookup in Rust** (on tokio):
 1. **Find days and files.** For each of the 7–8 days, Rust reads the manifest from memory and
    binary-searches the `acme` ws section, then its files for `(http_requests_total, checkout)`. That
-   gives one file set (two if a cut falls inside that run and buckets 40–47 straddle it): the series
+   gives one file set (two if a cut falls inside that run and vShards 40–47 straddle it): the series
    file and the 5m sample file, with their footers and zone maps already in the tail cache.
 2. **Find the slice.** In each series file, the sparse key index gives the few zones holding
-   `(acme, http_requests_total, checkout)` around buckets 40–47. Within them, the run ends of `metric`,
-   `ns` and `bucket` give `[rowFrom, rowTo)`. No hashing is needed.
+   `(acme, http_requests_total, checkout)` around vShards 40–47. Within them, the run ends of `metric`,
+   `ns` and `vShard` give `[rowFrom, rowTo)`. No hashing is needed.
 3. **Fetch and filter.** It fetches only those rows' segments for the columns it needs: filter labels,
    returned labels. These are usually segment cache hits. It then evaluates any remaining label filters
    on dictionary values. The sample rows are the same `[rowFrom, rowTo)` in the sample file (row
@@ -1408,7 +1409,7 @@ batches ahead of the consumer.
   ┌──────────────────────────────────────────────────────────┐
   │ G0  plan: days × files ≤ max-files-per-query;            │  none (cached manifests and footers)
   │     est. GETs (leaves × files × windows) ≤ max-gets      │
-  │ G1  rows of matching zones × (bucket share) upper bound  │  none (key index in the tail)
+  │ G1  rows of matching zones × (vShard share) upper bound  │  none (key index in the tail)
   ├──────────────────────────────────────────────────────────┤
   │ G2  after label filter in slice: series > limit          │  series-file slice
   │ G3  footer block counts (bound); count section if needed │  + count-section slice (rare)
@@ -1444,7 +1445,7 @@ batches ahead of the consumer.
 
 - **Immutable files** need no invalidation, TTL or consistency protocol. A new generation has new
   paths, and old entries age out.
-- **Block-keyed samples pool.** Sample row blocks are mostly aligned to bucket boundaries (§10), so a
+- **Block-keyed samples pool.** Sample row blocks are mostly aligned to vShard boundaries (§10), so a
   cached block is exactly what a later slice needs.
 - **Read-through flow.** Requested ranges are mapped to cache keys. Hits are pinned and read from disk,
   usually from the OS page cache. In-flight entries are awaited, so concurrent loads of the same
@@ -1485,7 +1486,7 @@ batches ahead of the consumer.
 - **Histogram schemas** need `filodb_vortex_ext` loaded, or the canonical layout (V-O8).
 - **Shared reader library** (in `filodb_ds_reader`):
   - `listSplits(dataset, timeRange, ws/metric/ns filters)` → `(day, file set, series row range)` splits
-    from the file key ranges and the sparse key index, aligned to bucket ranges, so engines get
+    from the file key ranges and the sparse key index, aligned to vShard ranges, so engines get
     parallelism without knowing the layout.
   - `read(split, labelFilters, columns)` → Arrow batches: a series shape (ws, ns, metric, merged labels
     map, or Arrow's canonical Variant, schema, coloc_hash, min_ts, max_ts) and a samples shape per schema.
@@ -1512,9 +1513,9 @@ batches ahead of the consumer.
   releases; library APIs may still change. The writer's Vortex version is pinned and recorded per day
   (V-D11). Upgrades roll out readers first, then writers.
 - **Evolution applies to new days only.** Readers support format versions N and N−1. Window counts,
-  row-block sizes, the allowed-encoding set, custom encoding versions, bucket bits, hash version and schemas
+  row-block sizes, the allowed-encoding set, custom encoding versions, vShard bits, hash version and schemas
   are recorded per day and mix within one query.
-- **Container neutrality.** The manifest, sort order, `SeriesHashing`, bucket semantics and row ranges
+- **Container neutrality.** The manifest, sort order, `SeriesHashing`, vShard semantics and row ranges
   don't depend on Vortex. `DayManifest.container` lets a future container coexist. Old days are read by
   their own reader until retention removes them, or are converted by an S3-to-S3 rewrite job; no raw
   data is needed.
@@ -1542,7 +1543,7 @@ flowchart LR
     `LongTimeRangePlanner` also plans the **downsample subtree** against the Vortex DS cluster and runs
     it as a shadow. It compares series count, sample count, value checksums, latency, S3 requests and
     bytes. Shadow results are never returned.
-  - **Why the whole subtree.** Cassandra DS leaves cover ingestion shards and Vortex leaves cover bucket
+  - **Why the whole subtree.** Cassandra DS leaves cover ingestion shards and Vortex leaves cover vShard
     ranges, so only subtree outputs are comparable.
   - **Committed days only.** The shadow plan clamps both sides to the last committed day.
   - **Expected mismatches:** series rejected by writer guardrails (§12.4), reported by reason.
@@ -1597,7 +1598,7 @@ filodb.vortex-downsample {
   }
   format {
     format-version = 1
-    bucket-bits = 8                     # V-D14
+    vshard-bits = 8                     # V-D14
     hash-version = 1                    # SeriesHashing version for new days
     hash-excluded-labels = ["le"]
     windows {                           # per resolution; count must divide 24h (V-D16)
@@ -1618,7 +1619,7 @@ filodb.vortex-downsample {
     job-start-delay = 3h
     target-file-bytes = 256 MiB         # per file set: series + all resolutions (V-D18, §12.2)
     cut-slack = 0.2                     # within a ws: look for a metric / ns boundary within ±20% of the target
-    max-file-bytes = 512 MiB            # hard cap; spill to a new part at a bucket boundary (§12.4)
+    max-file-bytes = 512 MiB            # hard cap; spill to a new part at a vShard boundary (§12.4)
     max-series-per-file = 2000000
     labels {
       storage = "variant"               # variant (V-D23) | map (fallback, decided by V-S5)
@@ -1668,7 +1669,7 @@ filodb.vortex-downsample {
     }
   }
   query-sharding {
-    num-shards = 32                     # power of two ≤ 2^bucket-bits; independent of raw num-shards
+    num-shards = 32                     # power of two ≤ 2^vshard-bits; independent of raw num-shards
   }
   retention {
     generation-gc-grace = 24h
@@ -1686,7 +1687,7 @@ filodb.vortex-downsample {
 
 | # | Spike | Output |
 |---|---|---|
-| V-S2 | **Window-major, block-major segment order, bucket-aligned row blocks and window-section spooling** with a custom `LayoutStrategy` and segment sink; `List` columns read by row range without an extra round trip for offsets; stock readers still read the files | Go or no-go for V-D7 |
+| V-S2 | **Window-major, block-major segment order, vShard-aligned row blocks and window-section spooling** with a custom `LayoutStrategy` and segment sink; `List` columns read by row range without an extra round trip for offsets; stock readers still read the files | Go or no-go for V-D7 |
 | V-S3 | **Footer size** per day vs row-block sizes, shredded labels, windows and schemas per file; zone-map and key-index size; parse time; whether layout subtrees load lazily; `target-file-bytes` vs stage 4 runtime | Row-block and file-size defaults; per-pod metadata footprint |
 | V-S4 | **JNI handoff.** Lookup and scan through the bridge into `RawDataRangeVector`: CPU, GC and memory vs the Cassandra DS path | Confirms V-D9, or motivates Arrow readers in Scala |
 | V-S5 | **Label storage: shredded Variant vs map + promoted columns**, same promotion set, on one real production day. Include a workspace with many label names and a high-cardinality one. See §21.1. | Go or no-go for V-D23 |
@@ -1759,7 +1760,7 @@ single logical `labels` view in the reader library.
 | V-O8 | Histogram interop: custom encoding plus a plugin, or a canonical built-in layout | §11 |
 | V-O9 | ~~How sample files reference series rows for SQL joins~~ | **Resolved:** a Sequence-encoded `row` column in both file kinds (§6) |
 | V-O10 | How the raw cluster handles a target-schema change inside a query range today | Reuse it for §5.5 |
-| V-O11 | Is the bucket distribution uniform on real data, and how much skew do coarse target schemas cause? | Bucket-size histogram in the job |
+| V-O11 | Is the vShard distribution uniform on real data, and how much skew do coarse target schemas cause? | vShard-size histogram in the job |
 | V-O12 | Pre-agg datasets: raw retention vs the daily cadence | Verify |
 | V-O13 | When, if ever, is a finalized leaf plan deserialized on another node? | Re-lookup fallback exists |
 | V-O14 | Metadata query support | Next iteration |
@@ -1767,10 +1768,10 @@ single logical `labels` view in the reader library.
 | V-O16 | AWS S3 vs S3-compatible stores (tag-filtered lifecycle rules, per-prefix limits and splitting, consistency, conditional writes `If-None-Match` / `If-Match` for the rerun lease and swap) | Assume AWS; verify. Without tag lifecycle, the retention job deletes manifest-listed files. |
 | V-O17 | Phase 1 partitions, shadow sample rate, exit-criteria thresholds | Agree before Phase 1 |
 | V-O18 | `QueryLogLabelPromotionProvider` inputs: where alert and dashboard queries are logged, origin tagging, retention of the label-usage table | Before F2 |
-| V-O19 | Series and sample file layouts, zone-map contents and placement in the tail, sparse key-index encoding (§8.5), membership filters, intra-bucket sort labels | Being designed separately |
+| V-O19 | Series and sample file layouts, zone-map contents and placement in the tail, sparse key-index encoding (§8.5), membership filters, intra-vShard sort labels | Being designed separately |
 | V-O20 | Read raw chunk metadata (part key, chunk ID, row count) without chunk bytes, to compute `inputDigest` before stage 4 and skip unchanged reruns early | Optional optimization (§12.6.5) |
 | V-O21 | Labels repeated in every day's series file (§23.2): share one series file across several days, with daily sample files row-aligned to it, via a compaction job | Size from V-S5; design later |
-| V-O22 | Sort order within a metric run: `(ns, bucket)` (current) or `(bucket, ns)` (§21.2) | Decide from namespace sizes per metric and the query mix on a production day |
+| V-O22 | Sort order within a metric run: `(ns, vShard)` (current) or `(vShard, ns)` (§21.2, §21.3) | Decide from namespace sizes per metric and the query mix on a production day |
 | V-O23 | Floor for small workspaces: minimum file-set size, footer and PUT overhead per workspace, short Spark tasks (§21.2) | Measure the workspace size distribution; consider a minimum below which per-ws files are still written but footers are trimmed |
 
 ### Risks
@@ -1783,7 +1784,7 @@ single logical `labels` view in the reader library.
 | V-R4 | Custom histogram encodings reduce interop | V-O8 |
 | V-R5 | JNI bridge: leaks, panics, native memory outside JVM accounting | Bridge rules (§13.3); fault-injection tests |
 | V-R6 | Footer footprint on every pod | V-S3; row-block tuning; only present schemas as columns; `eager-metadata-days` |
-| V-R7 | Bucket skew from coarse target schemas | Skew metric; V-O11 |
+| V-R7 | vShard skew from coarse target schemas | Skew metric; V-O11 |
 | V-R8 | Build matrix: tokio, S3 SDK and TLS increase native binary size and build time; credentials and proxies must be configured in Rust | CI for linux x86_64/aarch64 and darwin; credential provider parity tests |
 | V-R9 | Residual filters slow for ad-hoc queries on rare keys | Coverage baseline; residual memoization; membership filters (V-O19); fallback to map (V-S5) |
 
@@ -1791,22 +1792,22 @@ single logical `labels` view in the reader library.
 
 What each major choice buys and what it costs. Items marked with an open are to be settled with data.
 
-**Sort order `(ws, metric, ns, bucket, labels)` (V-D13)**
+**Sort order `(ws, metric, ns, vShard, labels)` (V-D13)**
 
 | Gains | Costs |
 |---|---|
 | A cross-namespace query (`_ns_` omitted) reads one contiguous metric run, usually in one file | A namespace's data is spread over every metric run of its workspace. Namespace-scoped work pays for it: selectors without a metric name, future namespace-scoped metadata queries (V-D19), and deleting a namespace or giving it its own retention, which now needs a rewrite instead of a file delete |
 | A single-namespace query finds its rows cheaply: `ns` is run-end encoded inside each metric run | Cross-namespace reads can become one GET per namespace (below) |
 
-- **Cross-namespace GETs.** Bucket comes after namespace, so a leaf's rows are a separate piece inside each
+- **Cross-namespace GETs.** vShard comes after namespace, so a leaf's rows are a separate piece inside each
   namespace's part of the run, separated by the other leaves' rows (about (N−1)/N of each piece). Reads
   within `coalesce-max-gap` (1 MiB) merge into one GET. At the §23.2 baseline of 82 B per series per day
   at 5m, the gap stays under 1 MiB while a namespace has fewer than about 40k series in that metric, so
   the leaf still makes about one GET per window. If sample bytes are 10× larger (V-O1), the limit drops to
   about 4k series, and a large metric spread over many large namespaces costs about one GET per
   namespace per window per leaf.
-- **The alternative,** `(ws, metric, bucket, ns, labels)`, gives cross-namespace leaves one contiguous
-  range per metric, but makes single-namespace queries filter `ns` inside every bucket. The choice depends
+- **The alternative,** `(ws, metric, vShard, ns, labels)`, gives cross-namespace leaves one contiguous
+  range per metric, but makes single-namespace queries filter `ns` inside every vShard. The choice depends
   on namespace sizes per metric and the query mix (V-O22).
 
 **Per-workspace files, cut by size within a workspace (V-D18)**
@@ -1836,12 +1837,12 @@ What each major choice buys and what it costs. Items marked with an open are to 
 | | Rewriting a day's series file means regenerating every resolution for that day (§12.6) |
 | | Freshness is about D+1, 4–6h (§12.5) |
 
-**Hash buckets with full fan-out (V-D12, V-D15)**
+**Hash vShards with full fan-out (V-D12, V-D15)**
 
 | Gains | Costs |
 |---|---|
 | N changes without rewriting data | Every query hits all N leaves, so small queries pay N times the GETs; range-aware fan-out (V-O7) is the main fix and probably belongs in v1 |
-| Series sharing a target schema land together: joins and aggregations need no shuffle | A coarse target schema can put a whole metric in one bucket, and so on one shard (V-R7) |
+| Series sharing a target schema land together: joins and aggregations need no shuffle | A coarse target schema can put a whole metric in one vShard, and so on one shard (V-R7) |
 
 **Other choices**
 
@@ -1851,6 +1852,22 @@ What each major choice buys and what it costs. Items marked with an open are to 
 | Rust over JNI (V-D8) | One implementation shared by writer, reader and connectors | Native memory outside JVM accounting, panic and leak handling, a larger build matrix (V-R5, V-R8) |
 | Decoded handoff in FiloDB vector formats (V-D9) | No query engine changes; no JVM-side decode | About 8 B per sample versus 1–3 B compressed, so large queries are memory-bound (G8, V-R3) |
 | Metadata queries empty in v1 (V-D19) | Smaller v1 scope | No label-value queries yet; namespace-scoped ones will be costly later because of the sort order (above) |
+
+### 21.3 Where to put `vShard` in the sort key (V-O22)
+
+![Trade-offs of placing vShard first, before namespace, or after namespace](images/vshard-placement-tradeoffs.svg)
+
+| | A: `(ws, vShard, metric, ns, labels)` | B: `(ws, metric, vShard, ns, labels)` | C: `(ws, metric, ns, vShard, labels)` (current) |
+|---|---|---|---|
+| Q1 one namespace (common) | ✕ 8 GETs per window | ~ 1 GET, reads every namespace's share | ✓ 1 GET, exact |
+| Q2 all namespaces | ✕ 8 GETs per window | ✓ 1 GET, exact | ~ 1 GET per large namespace |
+| Q3 several metrics, one namespace | ✓ metrics share GETs | ~ 1 slice per metric | ~ 1 slice per metric |
+| Compression | ✕ metric split 256 ways | ~ metric kept together | ✓ metric and namespace kept together |
+| Row blocks and footers | ✕ tiny blocks or whole-block over-read | ✓ full blocks, smallest footers | ~ tiny (ns, vShard) runs merged |
+| Files per leaf | ✓ only its own files | ~ about 1 per metric | ~ about 1 per metric |
+
+**Keep C.** Pick B only if cross-namespace queries dominate; A only pays off when each leaf owns about
+one vShard (N ≈ 2^B). An interactive version is in `vshard-placement-tradeoffs.html`.
 
 ---
 
@@ -1863,7 +1880,7 @@ flowchart LR
   F --> W["F2 Writer + JNI bridge<br/>in the Spark job"]
   F --> R["F3 Reader + JNI bridge:<br/>lookup, scan, caches, limits"]
   R --> SH["F4 Scala shard,<br/>store factory, metrics"]
-  I --> PL["F5 Planner: DS num-shards,<br/>bucket-range leaves,<br/>target-schema routing,<br/>shadow subtree"]
+  I --> PL["F5 Planner: DS num-shards,<br/>vShard-range leaves,<br/>target-schema routing,<br/>shadow subtree"]
   W --> L["F6 Load tests,<br/>dual-write vetting"]
   SH --> L
   PL --> L
@@ -1881,8 +1898,8 @@ flowchart LR
 - **F3 – Reader**: slice location, filters, alignment, row-range fetch, decode and handoff, segment
   cache, G0–G8, the JNI reader bridge.
 - **F4 – Shard and factory**, with metrics: GETs and bytes per phase, cache hit ratios, slice sizes per
-  leaf, the bucket-size histogram, `SlowDown` count, native memory.
-- **F5 – Planner**: DS `num-shards`, `bucketRange` on leaves (proto), target-schema routing with split
+  leaf, the vShard-size histogram, `SlowDown` count, native memory.
+- **F5 – Planner**: DS `num-shards`, `vShardRange` on leaves (proto), target-schema routing with split
   and stitch at change points, `latestDownsampleTimestampFn`, an audit for assumptions that DS and raw
   shard counts are equal, per-partition `downsample-store`, shadow subtree execution.
 - **F6 – Load tests and vetting**, including the burst gate with a cold cache. Tune N, windows, row-block
@@ -1898,8 +1915,8 @@ flowchart LR
 | Ordering and part keys | Sort order is total; part-key rebuild round trip per schema, including missing vs empty labels and keys in shredded fields vs the residual |
 | Promotion | Query results are identical whatever keys are shredded, including when the shredded set changes between days inside a query range; provider failure falls back as specified; re-running a day reproduces the same files |
 | Slicing | For random N ≤ 2^B, the union of leaf slices covers every series and every sample exactly once, per file and per day; the per-row fallback for old days with a smaller B |
-| File cuts and zones | Files' key ranges are disjoint and cover the day; results are identical for any `target-file-bytes`, including runs split across files at bucket boundaries; key-index and zone-map pruning return the same rows as a full scan |
-| Row alignment and blocks | Every sample file's row count equals the series file's, and row *i* is the same series in every file; zero edge over-read for buckets ≥ the minimum block size; correct reads for slices inside merged blocks; each value list has the same length as its `ts` list |
+| File cuts and zones | Files' key ranges are disjoint and cover the day; results are identical for any `target-file-bytes`, including runs split across files at vShard boundaries; key-index and zone-map pruning return the same rows as a full scan |
+| Row alignment and blocks | Every sample file's row count equals the series file's, and row *i* is the same series in every file; zero edge over-read for vShards ≥ the minimum block size; correct reads for slices inside merged blocks; each value list has the same length as its `ts` list |
 | Target schema | Single-leaf routing equals full fan-out; correct stitched results across a change (`rate` across it) |
 | Encodings | Round trip per schema and allowed encoding; files written with each encoding set mix in one query; unknown custom encodings fail clearly |
 | Handoff | Identical query results to the Cassandra DS path across schemas and functions, including across midnight |
