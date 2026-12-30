@@ -2118,14 +2118,18 @@ flowchart LR
 
 ## 23. Capacity per Partition: Storage and Peak Query Throughput
 
-A first projection for **iteration 1, Option 2** (§12.7: 1m daily files kept 35 days, raw data in
-Cassandra for 7 days), with a rough projection for **Option 3**, the long-term target (Option 2 plus 5m
-monthly files kept 2 years). All numbers are to be replaced by measurements (V-O1).
+A first projection in two **retention phases**:
+- **Retention phase 1 (35 days):** what is built first, Option 2 in §12.7: 1m daily files kept 35 days,
+  raw data in Cassandra for 7 days.
+- **Retention phase 2 (2 years):** once the monthly tier has built two years of history, Option 3 in
+  §12.7: phase 1 plus 5m monthly files kept 2 years. Rough.
 
-![Capacity projection: storage for Options 2 and 3, cold GETs per query, and cold latency per leaf](images/capacity-projection.svg)
+All numbers are to be replaced by measurements (V-O1).
 
-*Summary of §23.2–23.4. The figures are projections (V-O1); the sections below keep only the
-derivations and findings the figure doesn't show.*
+![Capacity projection for retention phases 1 and 2: storage, the three projected queries, and cold-peak bandwidth](images/capacity-projection.svg)
+
+*Summary of §23.2–23.4: storage per cell (§23.2), the three projected queries (§23.3, §23.4) and
+per-pod reads at a fully cold 10 QPS peak. Projections, not measurements (V-O1).*
 
 ### 23.1 Inputs
 
@@ -2135,15 +2139,15 @@ derivations and findings the figure doesn't show.*
 | Active time series per cell | **40M** | Current deployments |
 | Workspaces and namespaces | ~10 workspaces per cell, 10–20 namespaces each (100–200 per cell) | Current estimate |
 | Raw retention | 7 days, in Cassandra | §12.7 |
-| Tiers | Option 2: 1m daily files, TTL 35 days. Option 3: plus 5m monthly files (30-day spans), TTL 2 years | §12.7 |
-| Queries | 2,000 series matched on each day (one metric in one namespace). Option 2: a 30-day query. Option 3: a 90-day and a 1-year query ending now | Given |
+| Tiers | Phase 1: 1m daily files, TTL 35 days. Phase 2: plus 5m monthly files (30-day spans), TTL 2 years | §12.7 |
+| Queries | 2,000 series matched on each day (one metric in one namespace). Phase 1: a 30-day query. Phase 2: a 90-day and a 1-year query ending now | Given |
 | Peak query load | **10 QPS** of such queries | Given |
 | Pods and query shards | 32 pods, N = 32, so 32 leaves per query (full fan-out, V-D15) | V-D14 |
 | Labels per series per day | 30–150 B compressed | Assumption; measured in V-S5 |
 | S3 prices | GET $0.40 per million; storage $0.023 per GB-month (S3 Standard) | AWS list prices |
 
 The 30-day query is taken over 30 daily 1m files, the upper bound: a range ending now reads raw data
-for its last 7 days and 23 daily files. An Option 3 query ending now reads 1m files for days 7–35
+for its last 7 days and 23 daily files. A phase 2 query ending now reads 1m files for days 7–35
 (28 files) and whole monthly files beyond.
 
 ### 23.2 Storage per partition
@@ -2162,7 +2166,7 @@ per series per day (5m) = 150–300 GB / 40M                      ≈ 3.75–7.5
 > value, in line with compressed FiloDB vectors (about 1–3 B per value) for multi-column schemas. Vortex
 > encodings may do better; V-S2 and V-S5 measure it.
 
-| | Option 2 (iteration 1) | Option 3 (rough) |
+| | Retention phase 1 (35 days) | Retention phase 2 (2 years, rough) |
 |---|---|---|
 | 1m daily files, 35 days | 35 × 0.75–1.5 TB ≈ 26–53 TB | 26–53 TB |
 | 5m monthly files, 2 years | — | 730 × 150–300 GB ≈ 110–220 TB (37–73 TB at 15m) |
@@ -2174,7 +2178,7 @@ per series per day (5m) = 150–300 GB / 40M                      ≈ 3.75–7.5
 **Finding: the segment cache holds a working set, not the partition,** in both options, so hit rates
 depend on how much dashboards overlap and need measuring.
 
-### 23.3 Option 2: 30-day query (2,000 series, 32 leaves)
+### 23.3 Retention phase 1: 30-day query (2,000 series, 32 leaves)
 
 ```
 GETs per leaf        = 30 days × 2 (series slice + data)    = 60    (+2 per day whose slice straddles a cut)
@@ -2206,7 +2210,7 @@ just within the 512 MiB G8 budget.
 of 360–710 MB/s per pod are the constraint. Range-aware fan-out (V-O7) with 4 leaves cuts GETs to about
 240, not bytes; the segment cache cuts both.
 
-### 23.4 Option 3: 90-day and 1-year queries (2,000 series, 32 leaves, rough)
+### 23.4 Retention phase 2: 90-day and 1-year queries (2,000 series, 32 leaves, rough)
 
 | | 90 days ending now | 1 year ending now |
 |---|---|---|
@@ -2226,21 +2230,21 @@ of 360–710 MB/s per pod are the constraint. Range-aware fan-out (V-O7) with 4 
   Bytes, not GETs, grow with range.
 - **The 1m files for days 7–35 dominate a 90-day query's bytes** (about 70%). A 5m daily tier for
   those days (TTL 35 days, about +5–11 TB) would cut bytes 2–3× and keep 20k-series 90-day queries
-  within G8; to decide with Option 3 (V-O26).
+  within G8; to decide with phase 2 (V-O26).
 - **Long ranges at peak rely on the cache,** range-aware fan-out (V-O7) and 15m monthly files, which
   cut the monthly bytes 3×.
 
 ### 23.5 Takeaways
 
-1. **Iteration 1 (Option 2) is small:** about 26–53 TB and $0.6k–1.2k per month per cell, with 35 days
-   of history beyond raw data. Option 3 adds two years of 5m history for about 136–273 TB in total.
-2. **GETs are not the bottleneck in either option** (about 1,900 for a 30-day query in Option 2,
-   2,000–2,600 for 90 days to 1 year in Option 3); **bandwidth at a cold peak is**.
+1. **Retention phase 1 is small:** about 26–53 TB and $0.6k–1.2k per month per cell, with 35 days of
+   history beyond raw data. Phase 2 adds two years of 5m history for about 136–273 TB in total.
+2. **GETs are not the bottleneck in either phase** (about 1,900 for a 30-day query in phase 1,
+   2,000–2,600 for 90 days to 1 year in phase 2); **bandwidth at a cold peak is**.
 3. **Every projected query fits the per-query limits** at 2,000 series; at 20,000 series the 30-day
-   Option 2 query just fits G8, and Option 3's 90-day query needs the 5m daily tier to.
+   phase 1 query just fits G8, and phase 2's 90-day query needs the 5m daily tier to.
 4. **Cold latency is about 0.35–0.8 s p50 at low load** across these queries, and 1–2 s or more at a
    fully cold 10 QPS peak.
-5. **The segment cache holds a working set,** 0.8–1.7 TB per pod in Option 2 and 4.3–8.5 TB in Option 3
+5. **The segment cache holds a working set,** 0.8–1.7 TB per pod in phase 1 and 4.3–8.5 TB in phase 2
    against 250 GiB; hit rates need measuring.
 6. **Bytes per sample with Vortex encodings** still need measuring before sizing (V-O1); the 50–100 TB
    baseline implies about 2–4 B per value.
