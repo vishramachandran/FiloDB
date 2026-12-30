@@ -145,7 +145,7 @@ function strip(cells, st, groupBy) {
 const options = [
   { tag: "A", name: "vShard first", key: "(ws, <b>vShard</b>, metric, ns, labels)", cells: cellsA(),
     group: c => "v" + c.v, merge: 0,
-    q1: "2 separate pieces → 2 GETs per day (8 at N = 32)", q2: "2 pieces → 2 GETs per day (8 at N = 32)" },
+    q1: "2 separate pieces → 2 GETs per day (up to 64 at N = 32)", q2: "2 pieces → 2 GETs per day (up to 64 at N = 32)" },
   { tag: "B", name: "vShard before ns", key: "(ws, metric, <b>vShard</b>, ns, labels)", cells: cellsB(),
     group: c => "v" + c.v, merge: 2,
     q1: "1 GET, but it also reads other namespaces' rows (up to ~100× bytes)", q2: "1 GET, exact" },
@@ -173,10 +173,10 @@ const G = (t, d) => `<span class="st good"><i>✓</i>${t}</span><span>${d}</span
 const W = (t, d) => `<span class="st warn"><i>~</i>${t}</span><span>${d}</span>`;
 const B = (t, d) => `<span class="st bad"><i>✕</i>${t}</span><span>${d}</span>`;
 const rows = [
-  ["Q1 · one namespace (common dashboard)", B("Costly", "8 GETs per day"), W("Over-reads", "1 GET, reads every namespace's share"), G("Best", "1 GET, exact bytes")],
-  ["Q2 · all namespaces", B("Costly", "8 GETs per day"), G("Best", "1 GET, exact bytes"), W("More GETs", "1 per large namespace")],
+  ["Q1 · one namespace (common dashboard)", B("Costly", "up to 64 GETs per day"), W("Over-reads", "1 GET, reads every namespace's share"), G("Best", "1 GET, exact bytes")],
+  ["Q2 · all namespaces", B("Costly", "up to 64 GETs per day"), G("Best", "1 GET, exact bytes"), W("More GETs", "1 per large namespace")],
   ["Q3 · several metrics, one namespace", G("Best", "metrics share GETs"), W("OK", "1 slice per metric"), W("OK", "1 slice per metric")],
-  ["Compression", B("Worst", "metric split 256 ways"), W("Good", "metric kept together"), G("Best", "metric + ns kept together")],
+  ["Compression", B("Worst", "metric split 2,048 ways"), W("Good", "metric kept together"), G("Best", "metric + ns kept together")],
   ["Row blocks and footers", B("Costly", "tiny blocks, or whole-block over-read"), G("Best", "full blocks, smallest footers"), W("OK", "tiny (ns, vShard) runs get merged")],
   ["Files per leaf", G("Best", "leaf touches only its own files"), W("OK", "~1 file per metric"), W("OK", "~1 file per metric")],
 ];
