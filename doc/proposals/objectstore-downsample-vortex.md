@@ -109,7 +109,7 @@ flowchart LR
 | REQ-3 | **Evolvable**: new encodings and layouts without architectural change | A new encoding or layout applies to new days, and old and new days mix in one query | Per-file version, encoding set and time span (§18) |
 | REQ-4 | **Readable by Spark, Trino, Flink** and similar engines through thin connectors | Each connector adapts the shared reader library; no format logic in connectors | §17 |
 | REQ-5 | **10 concurrent PromQL queries for one workspace** (large dashboards) | Ten concurrent large-dashboard queries meet the latency SLO, cold and warm | Burst gate (§19); per-pod limits (§14.5); segment cache (§16) |
-| REQ-6 | **Few object-store GETs per cold query** | Cold GETs per query class tracked against a target | vShard slices (§5), row alignment, vShard-aligned row blocks and section/block-major segments (§10), coalescing (§14.5) |
+| REQ-6 | **Few object-store GETs per cold query** | Cold GETs per query class tracked against a target | vShard slices (§5), row alignment, vShard-group-aligned row blocks and block-major segments (§10), coalescing (§14.5) |
 | REQ-7 | **PUT volume within budget** | PUTs per day per cell modelled | Daily job, about 1,500 objects per day per cell (a series and a data file per key range, §7.1) |
 | REQ-8 | **Low-latency distributed execution**: cacheable metadata, minimal irrelevant IO, parallel fetch | Latency SLOs per query class | Manifests and tail packs (§7.3), slices (§5.3), segment cache (§16) |
 | REQ-9 | **Time-bucketed**, so expired data is a cheap delete | Expiry needs no rewrite and no full-bucket listing | Per-day manifests, per-resolution files, tag-based lifecycle rules (§7.2) |
@@ -143,7 +143,7 @@ flowchart LR
 | V-D4 | **Two files per tier per file set** (a key range of the span): a **series file** (labels, keys, hashes, per-series stats) and a **data file** (timestamps and values). Compliance rewrites (redacting labels, deleting series) touch only the series file (§12.8). | Proposed |
 | V-D5 | **Each tier's files expire on its own TTL**; the data file holds only the schemas present in it | Proposed |
 | V-D6 | **Series and data files are row-aligned**: row *i* of the data file is row *i* of the series file, Both carry a `row` column and the manifest records a pair ID, so alignment is checked on write and on read. The data file holds nothing derived from labels. A series with no data in a tier is absent from that tier's pair. | Proposed |
-| V-D7 | **Row blocks cut at vShard boundaries** (bounded by min/max samples per block) and **block-major segment order** in each file (§10) | Proposed; feasibility is spike V-S2 |
+| V-D7 | **Data-file row blocks cut at vShard-group boundaries**: 2^7 groups of 2^(B−7) vShards, so leaf slices are block-aligned for any N ≤ 128 (bounded by min/max samples per block), and **block-major segment order** in each file (§10). Cutting at every vShard would give 3.5–7M blocks per day and footers too large to cache (§10.1). | Proposed; feasibility is spike V-S2 |
 | V-D8 | **Rust owns writer, reader, segment cache, S3 client and `SeriesHashing`.** Scala keeps Spark orchestration, `BatchDownsampler`, the shard, the planner and the query engine. | Proposed |
 | V-D9 | The reader hands samples to the JVM as **direct ByteBuffers in existing uncompressed FiloDB vector formats**, with synthesized chunk infos (§13.4) | Proposed |
 | V-D10 | An absent label is **missing** in the Variant; a present empty value is `""` | Proposed |
@@ -165,6 +165,7 @@ flowchart LR
 | V-D26 | **Queries are scoped to one workspace.** A query must pin `_ws_` with Equals; queries without it, or whose `_ws_` In/regex matches more than one workspace, are rejected before any IO (G0, §15). The planner enforces it first: for a query whose range reaches this store, `ShardKeyRegexPlanner` and the multi-partition planners reject a `_ws_` In or regex that resolves to more than one workspace instead of splitting it into per-workspace sub-plans. The leaf check is the backstop. A 90-day query across all ~10 workspaces would touch 75k–150k files. | Proposed |
 | V-D27 | **`series_hash`**: a 64-bit hash of all of a series' labels in canonical order (XXH64, its own seed, versioned with `SeriesHashing`), stored in the series file only and recomputed by compliance rewrites. It identifies a series independently of vShards and colocation, and is a fast pre-key for cross-day alignment and an identity for external engines. | Proposed |
 | V-D28 | **Compliance by series-file rewrite** (§12.8): any label except the sort-order columns can be redacted or nulled, and a series deleted by a `deleted` tombstone, through an append-only compliance ledger applied by every later write. Data files are not rewritten; deleted series' data rows disappear at the next data-file rewrite or expiry. | Proposed |
+| V-D29 | **Data-file footers stay out of the tail pack.** The tail pack holds the series files' tails (footer, zone maps, sparse key index) and a small **block directory** per data file: first row, byte offset and length of each row block. Data-file footers are loaded on first use into a bounded disk cache, fetched in parallel with the slice's data range, and data-file columns carry no zone maps. This keeps per-pod metadata at about 2–7 GB on disk for 35 days instead of 74–294 GB (§10.1). | Proposed; sizes measured in V-S3 |
 
 ---
 
@@ -328,6 +329,8 @@ leaf i (0 ≤ i < N) covers query shard i  →  vShards [i·2^(B−n), (i+1)·2^
 | 64–128 | 2–4× N = 32 | 64–128 leaves | If large-query latency is CPU-bound |
 
 Start at N = 32, B = 11. N can grow to 2,048 without rewriting data, so resharding is not expected.
+Up to N = 128, leaf slices stay aligned to data-file row blocks; above it, each run's slice reads at
+most one partial block at each edge (§10, Rule 1).
 
 ---
 
@@ -396,7 +399,7 @@ s3://filodb-ds-<cell>-<region>/<root>/<dataset>/            (one bucket per regi
 │       ├── CURRENT                                          {"generation":"g-01JDX…", "previous":…}
 │       └── g-01JDX…/
 │           ├── manifest.pb.zst                              file entries in key order, with key ranges and full data paths
-│           ├── tails.bin                                    every file's tail, in key order
+│           ├── tails.bin                                    series-file tails + data-file block directories, key order
 │           ├── promotion.pb                                 label promotion snapshot (§8.3)
 │           └── _SUCCESS
 ├── data/                                                    every data file, behind 20 bits of entropy
@@ -477,11 +480,12 @@ not prefix deletes.
 ### 7.3 Manifest and tail pack (per day)
 
 ```protobuf
-message FileTail   { uint64 fileSize = 1; uint64 tailOffset = 2; uint32 tailLength = 3; uint64 packOffset = 4; }
+message FileTail   { uint64 fileSize = 1; uint64 tailOffset = 2; uint32 tailLength = 3;
+                     uint64 packOffset = 4; uint32 packLength = 5; }   // pack holds the series tail or the data block directory (V-D29)
 message FilePair {                                                  // one per tier: a series file and a data file, row-aligned
   string res = 1;
   string seriesPath = 2; FileTail seriesTail = 3; string seriesGeneration = 4;   // may be newer than the data file's
-  string dataPath = 5;   FileTail dataTail = 6;   string dataGeneration = 7;
+  string dataPath = 5;   FileTail dataTail = 6;   string dataGeneration = 7;   // dataTail: footer location for lazy loads
   uint64 rowCount = 8;                                              // same in both files
   repeated string schemas = 9;                                      // schemas present in the data file
   uint64 samples = 10; uint64 sampleBytes = 11;                     // in the data file
@@ -531,8 +535,16 @@ message RerunInfo { string reason = 1; bool forced = 2; string rewriteFormat = 3
   ws-only range reads of the tail pack.
 - **`NsInfo`** carries per-namespace statistics (for G1, range-aware fan-out V-O7 and operators) and
   the target schema; with ~10 workspaces of 10–20 namespaces each, it is 100–200 entries per day.
-- **Tails** are Vortex footers. The writer records each file's footer offset and length and copies the
-  bytes into the tail pack, so a pod opens any file with no extra GET.
+- **What the tail pack holds (V-D29).**
+  - **Series files:** the whole tail (Vortex footer, zone maps and the sparse key index in `filodb.meta`).
+    Series files have few row blocks (§8.1), so these tails are small, and locating a slice
+    (§14.4 steps 1–4) needs no GET.
+  - **Data files:** only a **block directory**: per row block, `(firstRow, byteOffset, byteLength)`,
+    about 16 B per block. With block-major order (§10, Rule 2) it maps a slice's rows to the one byte
+    range to fetch, and gives G4 its byte counts, without opening the data file's footer.
+  - **Data-file footers** are not packed. `dataTail` records where each one is, and a pod loads it on
+    first use into its footer disk cache (§16), in parallel with the slice's data GET, so a cold file
+    costs one extra GET but no extra round trip. §10.1 has the sizes behind this choice.
 
 ### 7.4 Commit protocol (atomic per day)
 
@@ -699,9 +711,12 @@ inside a file must therefore be cheap and must not read the key columns of the w
 - **Column zone maps** prune the remaining zones for other predicates: `min_ts`/`max_ts` for the time
   range, and shredded `typed_value` min/max for Equals/In on promoted labels (valid for skipping, §8.2).
   Zone maps on `dpCount` give a per-zone G3 bound before the slice is read (§15).
-- **Both live in the tail.** The key index is in `filodb.meta`, and the writer places the zone-map
-  segments next to the footer, so both are in the tail pack every pod caches. Finding a slice needs no
-  GET until the slice's own key-column segments (§5.3 steps 2–4), which are usually cache hits.
+- **Both live in the series file's tail.** The key index is in `filodb.meta`, and the writer places the
+  zone-map segments next to the footer, so both are in the tail pack every pod caches (V-D29). Data
+  files carry no zone maps: min/max of sample values never prunes a PromQL lookup, and the useful
+  statistics (`min_ts`, `max_ts`, `dpCount`) are already per series in the series file.
+  Finding a slice needs no GET until the slice's own key-column segments (§14.4 step 5), which are
+  usually cache hits.
 - **Interop.** Stock Vortex readers use the zone maps for pushdown; the key index is an optimization
   only FiloDB's reader library needs (§17). Exact layouts are open (V-O19).
 
@@ -821,18 +836,25 @@ A leaf's slice is one contiguous row range per (ws, metric, ns) run: its vShards
 makes it the same row range in the series file and in the data file. Three writer rules keep a
 slice at about one GET per file and few wasted bytes.
 
-**Rule 1: row blocks cut at vShard boundaries (V-D7).**
-- Within each (ws, metric, ns) run, the writer cuts row blocks at vShard boundaries. In data files
-  it merges small vShards until a block holds `min-block-samples` and splits large vShards at
-  `max-block-samples`. The series file uses `min-block-rows` / `max-block-rows`.
-- Every leaf slice is a union of whole vShards for any N ≤ 2^B, so slice edges fall on block edges
-  wherever vShards are at least the minimum size. Edge over-read is then zero, whatever N is.
+**Rule 1: data-file row blocks cut at vShard-group boundaries (V-D7).**
+- The 2^B vShards are grouped into `2^block-align-bits` = 128 **alignment groups** of 2^(B−7) = 16
+  vShards each. Within each (ws, metric, ns) run, the writer cuts data-file row blocks only at group
+  boundaries. It merges small groups until a block holds `min-block-samples` and splits large groups
+  at `max-block-samples`. The series file uses `min-block-rows` / `max-block-rows`.
+- Every leaf slice is a union of whole groups for any N ≤ 128, so slice edges fall on block edges
+  wherever groups are at least the minimum size, and edge over-read is zero. N = 32 leaves 4× headroom.
+  Above N = 128, slice edges fall inside blocks and each run's slice reads at most one partial block
+  at each edge; nothing is rewritten.
+- **Why groups and not single vShards.** A typical run of a few thousand series has about one series
+  per vShard, so cutting at every vShard leaves blocks of 6–10 series-days and footers far too large
+  to cache (§10.1).
 - Small runs are merged with their neighbours, across ns or metric boundaries, until a block reaches
   the minimum size. Such a block is read by every leaf that touches any of its runs. That is bounded by
   the minimum size and small by definition, and the zone's key-index entries (§8.5) still let leaves
   skip it when none of its runs match.
 - File cuts (§12.2) always fall on block boundaries.
-- This doesn't tie the layout to N: blocks follow vShards, which are fixed, not query-shard boundaries.
+- This doesn't tie the layout to N: blocks follow vShard groups, which are fixed, not query-shard
+  boundaries.
 - Block boundaries are chosen per file. They don't need to match across the pair, because both are
   addressed by rows.
 
@@ -853,18 +875,52 @@ slice at about one GET per file and few wasted bytes.
 **Rule 3: aligned rows.** Both files of a pair have the same row count and pair ID, enforced at close
 (§12.4).
 
-**Footer size** grows with blocks × columns, and every pod caches every footer (§14.2), so it has to be
-measured, not assumed (V-S3):
-```
-footer bytes per day ≈ Σ_files (blocks_f × columns_f × bytes_per_block_column + fixed_f)
-blocks_f            ≈ Σ_(ws,metric,ns)-runs min(2^B, samples_run / min-block-samples), small runs merged   (≥ samples / max-block-samples)
-```
-Only schemas present in the file become columns (§6), which keeps `columns_f` to roughly 8–20 per
-file. Size-only cuts don't change the total block count per day; they only change how blocks are
-grouped into files, so fewer, larger footers with the same total size.
+### 10.1 Footer size and what pods cache (V-D29)
 
-Starting values to tune: data files `min-block-samples = 8k`, `max-block-samples = 128k`; series
-files `min-block-rows = 4k`, `max-block-rows = 64k`.
+Footer bytes grow with blocks × segments, so the block rule decides whether footers can be cached on
+every pod. An earlier draft cut data-file blocks at every vShard with `min-block-samples = 8k`, packed
+every file's footer into the tail pack, and had every pod load all of them. Projected from §23's inputs
+(estimates for V-S3 to replace):
+
+```
+footer bytes per day ≈ Σ_files (blocks_f × segments_per_block_f × bytes_per_segment + fixed_f)
+blocks_f            ≈ Σ_(ws,metric,ns)-runs min(2^B, samples_run / min-block-samples), small runs merged   (≥ samples / max-block-samples)
+
+samples per day        = 40M series × 1,440                       = 57.6B
+blocks per day         = 57.6B ÷ 8k–16k (≈ 1 series per vShard)   ≈ 3.5–7M
+segments per block     = 20–40   (List offsets and elements, struct validity, per column)
+footer bytes per day   ≈ 3.5–7M × 20–40 × ~30 B                   ≈ 2–8 GB
+on every pod, 35 days  ≈ 74–294 GB;  phase 2 monthly 5m files add 0.6–1.2 TB
+```
+
+One day's footers alone were 4–16× the 512 MiB parsed-footer cache, and a 5m monthly series (8,640
+samples) fills an 8k block by itself. Size-only file cuts don't help: they regroup the same blocks
+into files. Three changes fix this:
+
+| Change | Effect (estimate) | Cost |
+|---|---|---|
+| Blocks cut at 128 vShard groups, `min-block-samples = 32k` (Rule 1) | ≈ 1.5–2M blocks per day instead of 3.5–7M | Zero edge over-read only up to N = 128 |
+| No zone maps on data-file columns (§8.5) | Fewer segments and stats per block | None for PromQL; stock engines lose value-range pushdown, which they rarely need here |
+| Tail pack keeps series tails plus a 16 B-per-block directory per data file; data footers load on first use (§7.3) | Block directories ≈ 30 MB per day (about 1 GB for 35 days) plus series tails of about 45–170 MB per day, which grow with the number of shredded keys: about 2–7 GB per pod on disk for 35 days | One extra GET per data file a pod touches for the first time, in parallel with its data GET; a footer disk cache (§16) |
+
+- **Why lazy data footers are cheap.** Lookup and limits need only the series file and the block
+  directory. A data footer is needed only to decode the bytes already being fetched, so its GET runs
+  alongside the data GET rather than before it. Shard affinity means each pod mostly sees the footers
+  of its own shard's queries, and its footer cache keeps them across restarts.
+- **Dependency (V-S2).** The reader must be able to give Vortex a footer and segment bytes it fetched
+  itself (a custom segment source, which the segment cache needs anyway), and the footer must be
+  usable without parsing every block's layout up front. If not, the footer GET runs before the data
+  GET on a cold file, adding one round trip, and data-footer parse time adds to cold latency.
+- **Gate (V-S3).** Measure real bytes per segment and per block on a production day, and keep resident
+  metadata within an agreed per-pod budget (proposed: 8 GB on disk for 35 days, at the chosen
+  `max-shredded-labels`) before committing to V-D7.
+
+Only schemas present in the file become columns (§6), which keeps columns to roughly 8–20 per file.
+
+Starting values to tune: data files `min-block-samples = 32k`, `max-block-samples = 128k`, alignment
+groups `block-align-bits = 7`; monthly period files (§12.7) `min-block-samples = 128k–256k`, because a
+series has 8,640 samples a month and monthly slices are large enough that edge over-read matters less;
+series files `min-block-rows = 4k`, `max-block-rows = 64k`.
 
 ---
 
@@ -1152,6 +1208,8 @@ a reader that works in spans, not days (§14.5).
 
 **To work out later**
 - Period length and resolution per tier (5m or 15m); over-read for short ranges inside a period file.
+- Row-block sizes for period files: a series has 8,640 samples a month at 5m, so blocks are sized by
+  samples (`min-block-samples` 128k–256k), not by vShard group, to keep footers bounded (§10.1).
 - Manifests: a period manifest that supersedes its days, with an atomic switch, recording its source
   days' generations so that a later rerun of one day makes the reader fall back to daily files until
   the period is rewritten.
@@ -1355,8 +1413,11 @@ classDiagram
 ### 14.2 Bootstrap and refresh
 
 - Every pod caches **all** days' manifests and tail packs, because any leaf can touch any file. That
-  is 2 GETs per day per pod (about 70 for 35 days in iteration 1) plus a footprint measured in V-S3;
-  Option 3's monthly files add a few per month.
+  is 2 GETs per day per pod (about 70 for 35 days in iteration 1). The tail pack holds series-file
+  tails and data-file block directories only (V-D29), about 2–7 GB per pod for 35 days by the §10.1
+  estimate, measured in V-S3; Option 3's monthly files add a few GETs per month.
+- Data-file footers aren't loaded at bootstrap. A pod fetches each one the first time a query touches
+  that file, in parallel with the data GET, and keeps it in its footer disk cache (§16).
 - `eager-metadata-days` (default: all) bounds what loads at bootstrap. Older days load on the first query
   that touches them, into a disk LRU. The pod is ready once the eager window is present.
 - Every 10 minutes the pod checks `CURRENT` for the last 3 days and swaps a day atomically on change.
@@ -1431,8 +1492,9 @@ sequenceDiagram
 - **Concatenation.** Spans don't overlap in time, so a series' chunk sets are concatenated with no
   merge. One partition per (series, span) would produce duplicate range-vector keys and wrong window
   results at span boundaries such as midnight.
-- **Fetch.** A slice's row range maps, in the data file, to row blocks and segments via
-  cached footers. `RangePlanner` merges ranges while
+- **Fetch.** A slice's row range maps, in the data file, to row blocks and one byte range via the
+  block directory in the tail pack (V-D29). The data file's footer comes from the footer cache, or on
+  a miss is fetched in parallel with the data range. `RangePlanner` merges ranges while
   `gap ≤ 1 MiB` and the merged range is ≤ 16 MiB. Misses go through the segment cache (§16).
 - **Burst protection:** retries with jittered backoff, adaptive (AIMD) concurrency per entropy prefix
   (the first 12 bits) on
@@ -1498,7 +1560,8 @@ query session close ──► release(handle)                 frees batch memory
 1. **Find days and files.** For each of the 7–8 days, Rust reads the manifest from memory and
    binary-searches the `acme` ws section, then its files for `(http_requests_total, checkout)`. That
    gives one file set (two if a cut falls inside that run and vShards 320–383 straddle it), and from it
-   the 1m series and data files, with their footers and zone maps already in the tail cache.
+   the 1m series and data files: the series file's footer, zone maps and key index, and the data
+   file's block directory, are already in the tail cache.
 2. **Find the slice.** In the series file, the sparse key index gives the few zones holding
    `(acme, http_requests_total, checkout)` around vShards 320–383. Within them, the run ends of `metric`,
    `ns` and `vShard` give `[rowFrom, rowTo)`. No hashing is needed.
@@ -1508,7 +1571,7 @@ query session close ──► release(handle)                 frees batch memory
    (row alignment), so no position lookup is needed.
 4. **Check limits and align days.**
    - G3: the exact sum of `dpCount` over the matched rows, already in the series slice. G4 comes from
-     footer segment sizes.
+     the block directory's byte lengths.
    - It aligns days by canonical label bytes, checking G5 as it goes, then checks G8.
    - On a failed limit it completes with a limit error, before any sample bytes are fetched.
 5. **Complete.** Rust keeps a **scan plan** in native memory: for each series, in sort order, its
@@ -1520,8 +1583,8 @@ builds `PartLookupResult` with `storeHandle` set to the native scan handle, and 
 `enforceLimits` policy to the estimates.
 
 **4. Read-ahead.** Once the scan plan exists, Rust starts fetching sample segments for the first series.
-It maps the slice's rows, in the data file, to row blocks and byte ranges with the cached
-footers, coalesces them, and routes them
+It maps the slice's rows, in the data file, to row blocks and byte ranges with the block
+directory, fetches the data footer alongside if it isn't cached, coalesces the ranges, and routes them
 through the segment cache. Read-ahead is bounded by `per-query-inflight-bytes`, so it stays a few
 batches ahead of the consumer.
 
@@ -1576,7 +1639,7 @@ batches ahead of the consumer.
 ```
                        IO performed so far                          check
   ┌──────────────────────────────────────────────────────────┐
-  │ G0  plan: one workspace (V-D26);                         │  none (cached manifests and footers)
+  │ G0  plan: one workspace (V-D26);                         │  none (cached manifests and tail packs)
   │     days × files ≤ max-files-per-query;                  │
   │     est. GETs (leaves × files × 2) ≤ max-gets        │
   │ G1  rows of matching zones × (vShard share) upper bound  │  none (key index in the tail)
@@ -1584,7 +1647,7 @@ batches ahead of the consumer.
   │ G2  after label filter in slice: series > limit          │  series-file slice
   │ G3  Σ samples of matched rows (series file)           │  same slice
   │ G5  distinct series while aligning days > limit          │  same slice
-  │ G4  Σ segment bytes of row blocks touched + series bytes │  footers only
+  │ G4  Σ bytes of row blocks touched + series bytes         │  block directory only
   │ G8  samples × requested columns × 8 B > decode budget    │  none
   ╞══════════════════════════════════════════════════════════╡  ← no sample bytes fetched above this line
   │ G6  streaming: fetched-bytes counter; rawScannedBytes     │  sample segments
@@ -1592,7 +1655,7 @@ batches ahead of the consumer.
   └──────────────────────────────────────────────────────────┘
 ```
 
-- **GET budget (G0).** Estimated from cached manifests and footers, assuming a cold cache, so the outcome
+- **GET budget (G0).** Estimated from cached manifests and tail packs, assuming a cold cache, so the outcome
   doesn't depend on cache state. This is what bounds queries over a long configured retention.
 - **Limits are per leaf**, as today: `enforcedLimits` and `warnLimits` from `plannerParams`, raising
   `QueryLimitException(reason)`.
@@ -1607,7 +1670,8 @@ batches ahead of the consumer.
 | Cache | Content | Medium | Bound | Key |
 |---|---|---|---|---|
 | Manifests | `CURRENT` + day manifests | Disk + compact native memory | Small | `(dataset, day, generation)` |
-| Tail packs | Footers of every file | Local disk (PVC) | Measured in V-S3 | `(day, generation)` |
+| Tail packs | Series-file tails (footer, zone maps, key index) and data-file block directories (V-D29) | Local disk (PVC) | ≈ 2–7 GB for 35 days (§10.1); measured in V-S3 | `(day, generation)` |
+| Data-file footers | Footers loaded on first use, fetched in parallel with the data range | Local disk (PVC or NVMe), LRU | 32 GiB per pod | File path |
 | Parsed footers | Layout trees, zone maps | Native LRU, bytes-bounded | 512 MiB | File path |
 | Segment cache, series pool | Series-file bytes, 1 MiB aligned segments | Local disk (NVMe preferred), SLRU | 50 GiB per pod | `(path, segment)` |
 | Segment cache, samples pool | Data-file row blocks (whole block ranges per data file; fixed 128 KiB segments for oversized blocks) | Local disk (NVMe preferred), SLRU | 200 GiB per pod | `(path, section, block)` or `(path, segment)` |
@@ -1615,8 +1679,8 @@ batches ahead of the consumer.
 
 - **Immutable files** need no invalidation, TTL or consistency protocol. A new generation has new
   paths, and old entries age out.
-- **Block-keyed samples pool.** Sample row blocks are mostly aligned to vShard boundaries (§10), so a
-  cached block is exactly what a later slice needs.
+- **Block-keyed samples pool.** Sample row blocks are aligned to vShard-group boundaries (§10), so for
+  N ≤ 128 a cached block is exactly what a later slice needs.
 - **Read-through flow.** Requested ranges are mapped to cache keys. Hits are pinned and read from disk,
   usually from the OS page cache. In-flight entries are awaited, so concurrent loads of the same
   dashboard collapse into one GET. Misses are coalesced and fetched in parallel. A cached entry inside a
@@ -1783,7 +1847,9 @@ filodb.vortex-downsample {
                  "fastlanes.for", "fastlanes.delta"]
       custom  = []                      # e.g. ["filodb.hist.v1"] (§11)
     }
-    sample-block-samples { min = 8192, max = 131072 }   # per data file (§10)
+    sample-block-samples { min = 32768, max = 131072 }  # per data file (§10, §10.1)
+    block-align-bits = 7                 # data blocks cut at 2^7 vShard groups; aligned slices for N ≤ 128
+    data-zone-maps = false               # no zone maps on data-file columns (§8.5, V-D29)
     series-block-rows    { min = 4096, max = 65536 }
   }
   writer {
@@ -1823,7 +1889,11 @@ filodb.vortex-downsample {
     max-files-per-query = 20000         # per query, after the single-workspace check (V-D26)
     max-gets-per-query = 20000          # G0
     metadata-dir = "/var/filodb/vx-meta"   # manifests + tail packs; PVC recommended
-    footer-cache-max-bytes = 512 MiB
+    footer-cache-max-bytes = 512 MiB    # parsed footers in native memory
+    data-footer-cache {                 # V-D29: data-file footers loaded on first use
+      dir = "/var/filodb/vx-footers"
+      max-bytes = 32 GiB
+    }
     eager-metadata-days = 0             # 0 = all retained days
     metadata-queries-enabled = false    # V-D19
     segment-cache {
@@ -1865,8 +1935,8 @@ filodb.vortex-downsample {
 
 | # | Spike | Output |
 |---|---|---|
-| V-S2 | **Block-major segment order, vShard-aligned row blocks and block spooling** with a custom `LayoutStrategy` and segment sink; `List` columns read by row range without an extra round trip for offsets; stock readers still read the files | Go or no-go for V-D7 |
-| V-S3 | **Footer size** per day vs row-block sizes, shredded labels and schemas per file; zone-map and key-index size; parse time; whether layout subtrees load lazily; `target-file-bytes` vs stage 4 runtime | Row-block and file-size defaults; per-pod metadata footprint |
+| V-S2 | **Block-major segment order, vShard-group-aligned row blocks and block spooling** with a custom `LayoutStrategy` and segment sink; `List` columns read by row range without an extra round trip for offsets; decoding from a footer and segment bytes fetched by FiloDB's own segment source, without parsing every block's layout up front, so a lazily loaded footer's GET can run in parallel with the data GET (V-D29); stock readers still read the files | Go or no-go for V-D7 |
+| V-S3 | **Footer size** per day vs row-block sizes and `block-align-bits`, shredded labels and schemas per file: bytes per segment and per block, series-tail and block-directory size, data-footer size and parse time; whether layout subtrees load lazily; `target-file-bytes` vs stage 4 runtime. Gate: resident metadata within the per-pod budget, proposed 8 GB on disk for 35 days (§10.1) | Row-block and file-size defaults; per-pod metadata footprint; go or no-go for V-D7 |
 | V-S4 | **JNI handoff.** Lookup and scan through the bridge into `RawDataRangeVector`: CPU, GC and memory vs the Cassandra DS path | Confirms V-D9, or motivates Arrow readers in Scala |
 | V-S5 | **Label storage: shredded Variant vs map + promoted columns**, same promotion set, on one real production day. Include a workspace with many label names and a high-cardinality one. See §21.1. | Go or no-go for V-D23 |
 
@@ -1965,7 +2035,7 @@ single logical `labels` view in the reader library.
 | V-R3 | Decoded handoff raises JVM-side memory and CPU | G8; V-S4; Arrow readers or Rust range functions later |
 | V-R4 | Custom histogram encodings reduce interop | V-O8 |
 | V-R5 | JNI bridge: leaks, panics, native memory outside JVM accounting | Bridge rules (§13.3); fault-injection tests |
-| V-R6 | Footer footprint on every pod | V-S3; row-block tuning; only present schemas as columns; `eager-metadata-days` |
+| V-R6 | Footer footprint on every pod | Data footers out of the tail pack (V-D29); vShard-group blocks; no data-file zone maps; V-S3 gate; only present schemas as columns; `eager-metadata-days` |
 | V-R7 | vShard skew from coarse target schemas | Skew metric; V-O11 |
 | V-R8 | Build matrix: tokio, S3 SDK and TLS increase native binary size and build time; credentials and proxies must be configured in Rust | CI for linux x86_64/aarch64 and darwin; credential provider parity tests |
 | V-R9 | Residual filters slow for ad-hoc queries on rare keys | Coverage baseline; residual memoization; membership filters (V-O19); fallback to map (V-S5) |
@@ -2006,7 +2076,7 @@ What each major choice buys and what it costs. Items marked with an open are to 
 
 | Gains | Costs |
 |---|---|
-| A lookup jumps to the right zones without reading the file's key columns, with no GET, because the index is in the cached tail | Row-block size is a direct trade: smaller blocks prune better but make footers larger, and every pod caches every footer of every retained day (V-S3, V-R6) |
+| A lookup jumps to the right zones without reading the file's key columns, with no GET, because the index is in the cached tail | Row-block size is a direct trade: smaller blocks prune better but make footers larger. Every pod caches every series tail and block directory of every retained day, and data footers as touched (V-D29, V-S3, V-R6) |
 | Column zone maps also prune by time and on shredded labels, and stock Vortex readers can use them | Stock readers can't use the key index, only the zone maps (§17) |
 | | Needs a custom Vortex layout and zone maps placed in the tail (V-S2, V-R1) |
 
@@ -2098,13 +2168,13 @@ flowchart LR
 | Promotion | Query results are identical whatever keys are shredded, including when the shredded set changes between days inside a query range; provider failure falls back as specified; re-running a day reproduces the same files |
 | Slicing | For random N ≤ 2^B, the union of leaf slices covers every series and every sample exactly once, per file and per day; the per-row fallback for old days with a smaller B |
 | File cuts and zones | Files' key ranges are disjoint and cover the day; results are identical for any `target-file-bytes`, including runs split across files at vShard boundaries; key-index and zone-map pruning return the same rows as a full scan |
-| Row alignment and blocks | Every section of a file has the same row count, and row *i* is the same series in every section; zero edge over-read for vShards ≥ the minimum block size; correct reads for slices inside merged blocks; each value list has the same length as its `ts` list |
+| Row alignment and blocks | Every section of a file has the same row count, and row *i* is the same series in every section; zero edge over-read for N ≤ 128 when vShard groups are ≥ the minimum block size, and at most one partial block per slice edge above it; correct reads for slices inside merged blocks; each value list has the same length as its `ts` list |
 | Target schema | Single-leaf routing equals full fan-out; correct stitched results across a change (`rate` across it) |
 | Encodings | Round trip per schema and allowed encoding; files written with each encoding set mix in one query; unknown custom encodings fail clearly |
 | Handoff | Identical query results to the Cassandra DS path across schemas and functions, including across midnight |
 | Limits | Each G-check rejects before the IO it claims to precede (IO counters); queries without exactly one `_ws_` are rejected with no IO (V-D26) |
 | Elasticity | Changing N at runtime gives identical results |
-| Segment cache | Results identical with the cache cold, warm, partial or disabled; concurrent misses issue one GET; pinned slots never evicted; crash recovery never serves a partial slot |
+| Segment cache | Results identical with the segment and data-footer caches cold, warm, partial or disabled; the block directory's byte ranges match the data footer's segment map; concurrent misses issue one GET; pinned slots never evicted; crash recovery never serves a partial slot |
 | Bridge | Leaks under cancellation and failure; panics fail the call, not the JVM; native memory budgets enforced |
 | Interop | Stock DuckDB and DataFusion read non-histogram files; reader-library Arrow output equals the PromQL path's values |
 | Retention | TTL changes and added resolutions change what is selected and deleted without touching other days; lifecycle rules match the TTLs; the retention job deletes only manifest-listed files; the orphan sweeper never deletes a file a live manifest references |
