@@ -5,6 +5,10 @@
 - Scope: downsampled data only. Histogram encodings, capacity numbers and several layout details are
   left for later iterations (§21). Raw data in the object store, cross-DC repair and metadata queries
   are out of scope.
+- **Rollout prerequisite: histograms.** Histogram schemas are not designed in iteration 1 (§11), but
+  they must be designed, built and vetted before Phase 1 can exit and before any partition runs on this
+  store alone (§19). Production partitions carry histogram data, and a store without it can't replace
+  Cassandra DS.
 
 ## Table of Contents
 
@@ -114,7 +118,7 @@ flowchart LR
 | REQ-8 | **Low-latency distributed execution**: cacheable metadata, minimal irrelevant IO, parallel fetch | Latency SLOs per query class | Manifests and tail packs (§7.3), slices (§5.3), segment cache (§16) |
 | REQ-9 | **Time-bucketed**, so expired data is a cheap delete | Expiry needs no rewrite and no full-bucket listing | Per-day manifests, per-resolution files, tag-based lifecycle rules (§7.2) |
 | REQ-10 | **No rigid schema**: any label set is stored | No series is dropped for label shape alone | `labels` as a shredded Variant (§8.2) |
-| REQ-11 | **Multiple value columns per series** | Every downsample schema is stored and read | One nullable struct of value lists per schema (§6) |
+| REQ-11 | **Multiple value columns per series** | Every downsample schema is stored and read | One nullable struct of value lists per schema (§6); histogram schemas in §11, required before rollout (§19) |
 | REQ-12 | **Staged adoption**: dual-write vetting, then new partitions only | Exit criteria met; new partitions run without a Cassandra DS keyspace | §19 |
 | REQ-13 | **Dashboard latency** competitive with today | Object-store p50 and p99 within the agreed SLO relative to Cassandra DS | §19 exit criteria |
 | REQ-14 | **Bounded memory and IO per query**, failing fast before bulk IO | Every limit check rejects before the IO it claims to precede | G0–G8 (§15) |
@@ -128,7 +132,8 @@ flowchart LR
 - Cutting existing partitions over from Cassandra DS (routing, backfill, decommission).
 - Porting `BatchDownsampler` or the FiloDB vector encoders to Rust (§13.2).
 - Range functions or PromQL execution in Rust.
-- Histogram encoding details (§11).
+- Histogram encoding details (§11). These are deferred, not optional: histograms gate rollout past
+  Phase 1 (§19).
 - Store gateway, raw data in S3, cross-DC repair, metadata queries on this store.
 
 ---
@@ -927,6 +932,16 @@ series files `min-block-rows = 4k`, `max-block-rows = 64k`.
 ## 11. Histograms (Iteration 2)
 
 Placeholder. This section will be designed in the next iteration.
+
+> **Required before rollout.** Histograms are deferred from iteration 1, not out of scope. Production
+> partitions carry histogram schemas (`prom-histogram`, the delta and OTel variants, exponential
+> histograms and their pre-agg forms), so Phase 1 can't exit, and Phase 2 can't start, until every
+> histogram schema is written, read and shadow-compared (§19). Until then:
+> - the iteration 1 writer skips histogram series and counts them as
+>   `ds_series_rejected{reason="histogram-unsupported"}`, so the gap is visible per partition;
+> - the Phase 1 shadow excludes histogram queries and reports them as a separate, expected gap;
+> - if a custom encoding isn't ready in time, the canonical layout with built-in encodings only (V-O8)
+>   is enough for rollout, and a custom encoding can follow for new days (§18).
 
 - **Logical type.** A Vortex extension type, `filodb.histogram`, over something like
   `Struct{ scheme: u32, counts: FixedSizeList<f64> | List<f64> }`. Bucket schemes are deduplicated per
@@ -1762,7 +1777,7 @@ batches ahead of the consumer.
 ```mermaid
 flowchart LR
   P0["Staging<br/>both stores, same raw data"] --> P1
-  P1["Phase 1: dual-write vetting<br/>a few prod partitions<br/>Cassandra DS serves<br/>Vortex store in shadow"] -->|exit criteria met| P2
+  P1["Phase 1: dual-write vetting<br/>a few prod partitions<br/>Cassandra DS serves<br/>Vortex store in shadow"] -->|"exit criteria met,<br/>histograms included"| P2
   P2["Phase 2: new partitions<br/>Vortex store only"] -.->|"later, separate effort"| P3["Cutover of existing partitions<br/>only once the required<br/>retention is built out"]
 ```
 
@@ -1779,7 +1794,8 @@ flowchart LR
   - **Why the whole subtree.** Cassandra DS leaves cover ingestion shards and Vortex leaves cover vShard
     ranges, so only subtree outputs are comparable.
   - **Committed days only.** The shadow plan clamps both sides to the last committed day.
-  - **Expected mismatches:** series rejected by writer guardrails (§12.4), reported by reason.
+  - **Expected mismatches:** series rejected by writer guardrails (§12.4), reported by reason; until
+    histograms land (§11), histogram queries are excluded from the shadow and reported separately.
   - **Offline validation** compares part keys, series sets and decoded samples for sampled days.
   - **Load test.** Burst gate: 10 QPS of 30-day dashboards for 5 minutes on freshly written days, with a
     cold segment cache, against the shadow cluster.
@@ -1789,13 +1805,15 @@ flowchart LR
 | Area | Criterion |
 |---|---|
 | Correctness | Shadow and validator mismatch rates below threshold, every mismatch explained; part-key rebuild mismatches zero or explained |
+| Histograms | Every histogram schema in the vetting partitions is written, read and shadow-compared, including `histogram_quantile` and rate over buckets, with mismatch rates below threshold (§11) |
 | Latency | p50 and p99 per query class within the agreed SLO relative to Cassandra DS |
 | Burst | Burst gate passes: p99 within SLO, `SlowDown` rate below threshold |
 | Cost | S3 request rate and cost per partition within the capacity model |
 | Job | Finishes within its window; executor memory (including native) and disk within sizing |
 | Operations | Bootstrap time, metadata footprint and refresh behavior measured; cache hit rates per query class measured |
 
-- **Phase 2, new partitions only.** Provisioning selects `downsample-store = cassandra | vortex`. New
+- **Phase 2, new partitions only.** Requires histogram support (§11): a new partition has no Cassandra
+  DS keyspace to fall back on, so every downsample schema must be stored here. Provisioning selects `downsample-store = cassandra | vortex`. New
   partitions get the Vortex job, the retention job and a DS cluster with the Vortex store factory, and
   no Cassandra DS keyspace. Query routing across partitions is unchanged. Production correctness relies
   on the writer self-check (§12.3). Rollback switches to `cassandra` going forward and re-downsamples
@@ -2039,6 +2057,7 @@ single logical `labels` view in the reader library.
 | V-R7 | vShard skew from coarse target schemas | Skew metric; V-O11 |
 | V-R8 | Build matrix: tokio, S3 SDK and TLS increase native binary size and build time; credentials and proxies must be configured in Rust | CI for linux x86_64/aarch64 and darwin; credential provider parity tests |
 | V-R9 | Residual filters slow for ad-hoc queries on rare keys | Coverage baseline; residual memoization; membership filters (V-O19); fallback to map (V-S5) |
+| V-R10 | Histograms not ready when the rest of iteration 1 is, which blocks Phase 1 exit and Phase 2 | Start F7 alongside F2–F6; ship the built-in canonical layout first (V-O8) and add a custom encoding for new days later; track skipped histogram series per partition |
 
 ### 21.2 Design trade-offs
 
@@ -2136,7 +2155,10 @@ flowchart LR
   W --> L["F6 Load tests,<br/>dual-write vetting"]
   SH --> L
   PL --> L
-  L --> H["F7 Histograms (iteration 2),<br/>interop connectors"]
+  F --> H["F7 Histograms (iteration 2):<br/>type, encoding, writer,<br/>reader, handoff"]
+  H --> X["Phase 1 exit,<br/>Phase 2"]
+  L --> X
+  L --> C["F8 Interop connectors,<br/>Arrow Flight"]
 ```
 
 - **F0 – Scala interfaces** (no behavior change): `DownsamplePartKeyIndexReader` with a Lucene adapter,
@@ -2156,8 +2178,10 @@ flowchart LR
   shard counts are equal, per-partition `downsample-store`, shadow subtree execution.
 - **F6 – Load tests and vetting**, including the burst gate with a cold cache. Tune N, row-block
   sizes, coalescing and cache pool sizes.
-- **F7 – Histograms and interop**: §11; then the DataFusion, Spark, Trino and Flink connectors and
-  Arrow Flight.
+- **F7 – Histograms** (§11): logical types, encoding (built-in canonical layout first if needed),
+  writer and reader support, JVM handoff for every histogram schema, and shadow coverage. Runs in
+  parallel with F2–F6 and **gates Phase 1 exit and Phase 2** (§19).
+- **F8 – Interop**: the DataFusion, Spark, Trino and Flink connectors and Arrow Flight.
 
 **Testing**
 
