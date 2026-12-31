@@ -2,7 +2,7 @@
 <rect width="1440" height="1250" fill="#f6f6f4"/>
 <defs><marker id="arr" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#666666"/></marker></defs>
 <text x="28" y="42" font-size="22" fill="#191919" font-weight="700" text-anchor="start" xml:space="preserve">Series file  ·  &lt;file&gt;.&lt;res&gt;.series.vortex</text>
-<text x="28" y="66" font-size="13.5" fill="#666666" font-weight="400" text-anchor="start" xml:space="preserve">One row per series with data in the tier, sorted by (ws, metric, ns, vShard, canonicalLabels). Read first; about 1% of a pair's bytes; the only file compliance rewrites touch (§8, §12.8).</text>
+<text x="28" y="66" font-size="13.5" fill="#666666" font-weight="400" text-anchor="start" xml:space="preserve">One row per series with data in the tier, sorted by (ws, metric, ns, vShard, canonicalLabels). Read first; about 2–5% of a pair's bytes; the only file compliance rewrites touch (§8, §12.8).</text>
 <rect x="28" y="82" width="12" height="12" rx="2" fill="#e3eefb" stroke="#257de0" stroke-width="1"/>
 <text x="46" y="92" font-size="11.5" fill="#666666" font-weight="400" text-anchor="start" xml:space="preserve">sort key / routing</text>
 <rect x="173.2" y="82" width="12" height="12" rx="2" fill="#ecece8" stroke="#7a7a74" stroke-width="1"/>
