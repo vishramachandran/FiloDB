@@ -215,9 +215,16 @@ to DataFusion and Flight.*
    each page with a general-purpose codec (zstd, snappy) and decodes it before any compute; it can
    skip pages and row groups by statistics, page indexes and bloom filters, but not compute on what
    it reads.
-5. **Alignment with Prometheus.rs.** Prometheus.rs is moving toward Vortex. Using the same format and
-   encodings lets FiloDB reuse its work, such as time-series encodings, readers and query operators,
-   and share data with it, with less integration effort than a Parquet-based store.
+5. **Alignment with Prometheus.rs.** Prometheus.rs is building its storage on Vortex. Its schema crate
+   (`prometheus-schema`, [prometheus.rs#32](https://github.com/prometheus-community/prometheus.rs/pull/32),
+   merged 2026-12-20) defines a `chunk_hot_variant_v1` layout written to `.vortex` files, chosen from
+   Vortex layout microbenchmarks in [prombenchy#28](https://github.com/bwplotka/prombenchy/pull/28)
+   (Vortex 0.97.0, 13 label and sample layouts). Like this design, it keeps frequently used labels
+   shredded out of a Parquet Variant and the rest in a residual (V-D23, §8.2); a reviewer reported about
+   80% lower write time, bytes per sample and allocations on real cluster metrics, with slower scans on
+   labels that aren't shredded. Using the same format and similar layouts lets FiloDB reuse its work,
+   such as time-series encodings, readers and query operators, and share data with it, with less
+   integration effort than a Parquet-based store.
 6. **Faster.** Vortex's own benchmarks report about 100× faster random access than modern Parquet,
    10–20× faster scans and about 5× faster writes, at similar compression. A leaf reads small slices
    at random offsets in many files, which is exactly the random-access case. These are the project's
@@ -2507,6 +2514,18 @@ leaf for the query mix; histograms decode about 870 MB and fit up to about 1,200
 - Integrations listed: Arrow, DataFusion, DuckDB, Spark 4.0, Polars, Pandas, ClickHouse; Iceberg "coming
   soon". Bindings: Rust, Python, `lang/java`, `lang/cpp`, `vortex-ffi`.
 - No delta-delta or XOR (Gorilla) encoding exists today.
+
+**Prometheus.rs and Vortex** (checked 2026-12-31)
+- [bwplotka/prombenchy#28](https://github.com/bwplotka/prombenchy/pull/28), merged 2026-12-17:
+  `storage-microbench`, a Rust microbenchmark of 13 Vortex 0.97.0 schemas and layouts (wide, hybrid
+  with a `Map`, two-table, chunked per series, normalized OTAP, shredded Variant) for prometheus.rs
+  issue #18, with `default` (BtrBlocks) and `compact` (Pco + Zstd) presets; benchmarks Write,
+  ScanToPromql and UnifyMergeL0. Compares Vortex layouts with each other, not with Parquet.
+- [prometheus-community/prometheus.rs#32](https://github.com/prometheus-community/prometheus.rs/pull/32),
+  merged 2026-12-20: the `prometheus-schema` crate, an Arrow data model defining the
+  `chunk_hot_variant_v1` layout selected from prombenchy#28, with XXH3-64 series IDs, STALE_NAN helpers
+  and `FileMeta` pruning descriptors (with `schema_version`). `.vortex` files are written by the
+  follow-up prometheus.rs#33 (`prometheus-vortex`).
 
 **Parquet Variant** (`apache/parquet-format`, `VariantEncoding.md`, `VariantShredding.md`, `LogicalTypes.md`)
 - Logical type `VARIANT(1)` annotates a group of `metadata` (required binary) and `value` (binary,

@@ -91,8 +91,8 @@
 <rect x="46" y="902" width="654" height="94" rx="6" fill="#e3eefb" stroke="#257de0" stroke-width="1"/>
 <rect x="46" y="902" width="6" height="94" rx="3" fill="#257de0" stroke="none" stroke-width="1"/>
 <text x="64" y="928" font-size="13.5" fill="#257de0" font-weight="700" text-anchor="start" xml:space="preserve">5 · Alignment with Prometheus.rs</text>
-<text x="64" y="954" font-size="12" fill="#191919" font-weight="400" text-anchor="start" xml:space="preserve">Prometheus.rs is moving toward Vortex: shared format and encodings let FiloDB</text>
-<text x="64" y="974" font-size="12" fill="#191919" font-weight="400" text-anchor="start" xml:space="preserve">reuse its encodings, readers and operators with less integration effort.</text>
+<text x="64" y="954" font-size="12" fill="#191919" font-weight="400" text-anchor="start" xml:space="preserve">Prometheus.rs stores data in Vortex with a hot-label Variant layout like ours</text>
+<text x="64" y="974" font-size="12" fill="#191919" font-weight="400" text-anchor="start" xml:space="preserve">(prometheus.rs#32, prombenchy#28): reuse its encodings, readers and operators.</text>
 <rect x="46" y="1006" width="654" height="94" rx="6" fill="#fcebdc" stroke="#d9701c" stroke-width="1"/>
 <rect x="46" y="1006" width="6" height="94" rx="3" fill="#d9701c" stroke="none" stroke-width="1"/>
 <text x="64" y="1032" font-size="13.5" fill="#d9701c" font-weight="700" text-anchor="start" xml:space="preserve">6 · Faster</text>
