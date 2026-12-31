@@ -1,9 +1,25 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="1440" height="1150" viewBox="0 0 1440 1150" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" role="img" aria-label="Capacity projection for retention phases 1 and 2: storage, three projected queries, cold-peak bandwidth and decode memory">
-<rect width="1440" height="1150" fill="#f6f6f4"/>
+<svg xmlns="http://www.w3.org/2000/svg" width="1440" height="1250" viewBox="0 0 1440 1250" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" role="img" aria-label="Capacity projection for retention phases 1 and 2: storage, three projected queries, cold-peak bandwidth and decode memory">
+<rect width="1440" height="1250" fill="#f6f6f4"/>
 <defs><marker id="arr" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#666666"/></marker></defs>
 <text x="28" y="42" font-size="22" fill="#191919" font-weight="700" text-anchor="start" xml:space="preserve">Capacity per partition: retention phase 1 (35 days) and phase 2 (2 years)</text>
 <text x="28" y="66" font-size="13.5" fill="#666666" font-weight="400" text-anchor="start" xml:space="preserve">40M active series (~80M distinct per day, 400M+ per month), 2,000 series per day per query in the query mix (35% gauge-like, 32.5% counter-like, 32.5% histogram-like), 32 pods, N = 32.</text>
 <text x="28" y="86" font-size="13.5" fill="#666666" font-weight="400" text-anchor="start" xml:space="preserve">Projection, not measurement: bytes per series derived from today's 50 TiB of downsampled data; phase 2 is rough (V-O1).</text>
+<rect x="28" y="106" width="1384" height="88" rx="8" fill="#ffffff" stroke="#d6d6d1" stroke-width="1"/>
+<text x="46" y="132" font-size="13.5" fill="#191919" font-weight="700" text-anchor="start" xml:space="preserve">What serves each age</text>
+<text x="46" y="150" font-size="11.5" fill="#666666" font-weight="400" text-anchor="start" xml:space="preserve">the planner stitches</text>
+<text x="46" y="166" font-size="11.5" fill="#666666" font-weight="400" text-anchor="start" xml:space="preserve">segments per range</text>
+<rect x="230" y="120" width="716.72" height="46" rx="4" fill="#dff3ec" stroke="#1f9a74" stroke-width="1"/>
+<text x="242" y="140" font-size="12" fill="#1f9a74" font-weight="700" text-anchor="start" xml:space="preserve">15m monthly files · 35 days → 2 years · phase 2 (Option 3)</text>
+<text x="242" y="157" font-size="11" fill="#666666" font-weight="400" text-anchor="start" xml:space="preserve">S3 · 30-day files · TTL 2 years</text>
+<rect x="950.72" y="120" width="289.0" height="46" rx="4" fill="#e3eefb" stroke="#257de0" stroke-width="1"/>
+<text x="962.72" y="140" font-size="12" fill="#257de0" font-weight="700" text-anchor="start" xml:space="preserve">1m daily files · days 7–35</text>
+<text x="962.72" y="157" font-size="11" fill="#666666" font-weight="400" text-anchor="start" xml:space="preserve">S3 · phases 1 and 2 · 1m minimum</text>
+<rect x="1243.72" y="120" width="150.28" height="46" rx="4" fill="#ecece8" stroke="#7a7a74" stroke-width="1"/>
+<text x="1255.72" y="140" font-size="12" fill="#7a7a74" font-weight="700" text-anchor="start" xml:space="preserve">raw · 0–7 days</text>
+<text x="1255.72" y="157" font-size="11" fill="#666666" font-weight="400" text-anchor="start" xml:space="preserve">Cassandra</text>
+<text x="230" y="184" font-size="11" fill="#666666" font-weight="400" text-anchor="start" xml:space="preserve">← 2 years ago</text>
+<text x="1394" y="184" font-size="11" fill="#666666" font-weight="400" text-anchor="end" xml:space="preserve">now →</text>
+<g transform="translate(0,100)">
 <rect x="28" y="106" width="520" height="400" rx="8" fill="#ffffff" stroke="#d6d6d1" stroke-width="1"/>
 <rect x="42" y="119" width="22" height="22" rx="11" fill="#191919" stroke="none" stroke-width="1"/>
 <text x="53" y="135" font-size="12" fill="#ffffff" font-weight="700" text-anchor="middle" xml:space="preserve">1</text>
@@ -164,4 +180,5 @@
 <text x="68" y="1040" font-size="12" fill="#191919" font-weight="400" text-anchor="start" xml:space="preserve">• Per-query limits bound long ranges, as intended: high-cardinality histogram queries hit G8 beyond ~90 days; long ranges use lower-cardinality pre-agg data.</text>
 <text x="68" y="1060" font-size="12" fill="#191919" font-weight="400" text-anchor="start" xml:space="preserve">• Churn (≈ 10k distinct series per monthly file for a 2,000-series-per-day query) raises rows and series limits over long ranges (V-O30).</text>
 <text x="68" y="1080" font-size="12" fill="#191919" font-weight="400" text-anchor="start" xml:space="preserve">• The 1m files for days 7–35 (1m is the minimum there) set the floor for every long-range query; 15m monthly files keep the rest small.</text>
+</g>
 </svg>

@@ -1,5 +1,5 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="1440" height="1290" viewBox="0 0 1440 1290" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" role="img" aria-label="Data file layout: Vortex layout tree, row blocks cut at vShard groups, block directory and lazy footer">
-<rect width="1440" height="1290" fill="#f6f6f4"/>
+<svg xmlns="http://www.w3.org/2000/svg" width="1440" height="1388" viewBox="0 0 1440 1388" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" role="img" aria-label="Data file layout: Vortex layout tree, row blocks cut at vShard groups, block directory and lazy footer">
+<rect width="1440" height="1388" fill="#f6f6f4"/>
 <defs><marker id="arr" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#666666"/></marker></defs>
 <text x="28" y="42" font-size="22" fill="#191919" font-weight="700" text-anchor="start" xml:space="preserve">Data file  ·  &lt;file&gt;.&lt;res&gt;.data.vortex</text>
 <text x="28" y="66" font-size="13.5" fill="#666666" font-weight="400" text-anchor="start" xml:space="preserve">Row i = row i of the series file (same row count and pair ID). Only row numbers, timestamps and values; about 95–98% of a pair's bytes; never rewritten by compliance (§6, §9).</text>
@@ -13,6 +13,19 @@
 <text x="532.8000000000001" y="92" font-size="11.5" fill="#666666" font-weight="400" text-anchor="start" xml:space="preserve">pruning / locating metadata</text>
 <rect x="717.6000000000001" y="82" width="12" height="12" rx="2" fill="#e4e4df" stroke="#3d3d3a" stroke-width="1"/>
 <text x="735.6000000000001" y="92" font-size="11.5" fill="#666666" font-weight="400" text-anchor="start" xml:space="preserve">layout &amp; footer metadata</text>
+<rect x="28" y="108" width="1384" height="86" rx="8" fill="#ffffff" stroke="#d6d6d1" stroke-width="1"/>
+<text x="46" y="134" font-size="13.5" fill="#191919" font-weight="700" text-anchor="start" xml:space="preserve">Tiers</text>
+<text x="46" y="154" font-size="11.5" fill="#666666" font-weight="400" text-anchor="start" xml:space="preserve">one file pair per tier</text>
+<text x="46" y="170" font-size="11.5" fill="#666666" font-weight="400" text-anchor="start" xml:space="preserve">and key range</text>
+<rect x="200" y="120" width="592.0" height="62" rx="6" fill="#e3eefb" stroke="#257de0" stroke-width="1"/>
+<text x="214" y="140" font-size="13" fill="#257de0" font-weight="700" text-anchor="start" xml:space="preserve">1m daily  ·  &lt;file&gt;.1m.data.vortex  ·  TTL 35 days</text>
+<text x="214" y="158" font-size="11.5" fill="#191919" font-weight="400" text-anchor="start" xml:space="preserve">Span = 1 day: lists up to 1,440 points per series (≈ 720 on average with churn)</text>
+<text x="214" y="174" font-size="11.5" fill="#191919" font-weight="400" text-anchor="start" xml:space="preserve">Row blocks 32k–128k samples, cut only at vShard-group edges (panel 3)</text>
+<rect x="804.0" y="120" width="592.0" height="62" rx="6" fill="#dff3ec" stroke="#1f9a74" stroke-width="1"/>
+<text x="818.0" y="140" font-size="13" fill="#1f9a74" font-weight="700" text-anchor="start" xml:space="preserve">15m monthly  ·  &lt;file&gt;.15m.data.vortex  ·  TTL 2 years</text>
+<text x="818.0" y="158" font-size="11.5" fill="#191919" font-weight="400" text-anchor="start" xml:space="preserve">Span = 30 days, rolled up from the 1m files: lists up to 2,880 points per series</text>
+<text x="818.0" y="174" font-size="11.5" fill="#191919" font-weight="400" text-anchor="start" xml:space="preserve">Row blocks 128k–256k samples, sized by samples, not vShard groups (§12.7)</text>
+<g transform="translate(0,98)">
 <rect x="28" y="110" width="800" height="470" rx="8" fill="#ffffff" stroke="#d6d6d1" stroke-width="1"/>
 <rect x="42" y="123" width="22" height="22" rx="11" fill="#191919" stroke="none" stroke-width="1"/>
 <text x="53" y="139" font-size="12" fill="#ffffff" font-weight="700" text-anchor="middle" xml:space="preserve">1</text>
@@ -22,7 +35,7 @@
 <text x="448" y="172" font-size="11" fill="#666666" font-weight="700" text-anchor="start" xml:space="preserve">expected encoding</text>
 <line x1="46" y1="179" x2="810" y2="179" stroke="#d6d6d1" stroke-width="1"/>
 <text x="50" y="200" font-size="12" fill="#191919" font-weight="700" text-anchor="start" font-family="'SF Mono', Menlo, Consolas, monospace" xml:space="preserve">chunked</text>
-<text x="358" y="200" font-size="11.5" fill="#666666" font-weight="400" text-anchor="start" font-style="italic" xml:space="preserve">one chunk = one row block · cut only at vShard-group edges · 32k–128k samples</text>
+<text x="358" y="200" font-size="11.5" fill="#666666" font-weight="400" text-anchor="start" font-style="italic" xml:space="preserve">one chunk = one row block · 32k–128k samples (1m) · 128k–256k (15m)</text>
 <line x1="56" y1="205" x2="56" y2="217" stroke="#b5b5af" stroke-width="1"/>
 <line x1="56" y1="217" x2="66" y2="217" stroke="#b5b5af" stroke-width="1"/>
 <text x="72" y="221" font-size="12" fill="#191919" font-weight="700" text-anchor="start" font-family="'SF Mono', Menlo, Consolas, monospace" xml:space="preserve">struct</text>
@@ -88,7 +101,7 @@
 <text x="117" y="452" font-size="12" fill="#191919" font-weight="600" text-anchor="start" font-family="'SF Mono', Menlo, Consolas, monospace" xml:space="preserve">&lt;histogram schema&gt;</text>
 <text x="358" y="452" font-size="11.5" fill="#191919" font-weight="400" text-anchor="start" font-family="'SF Mono', Menlo, Consolas, monospace" xml:space="preserve">Struct?</text>
 <text x="448" y="452" font-size="11.5" fill="#666666" font-weight="400" text-anchor="start" xml:space="preserve">iteration 2: List&lt;filodb.histogram&gt;</text>
-<text x="50" y="487" font-size="12.5" fill="#191919" font-weight="700" text-anchor="start" xml:space="preserve">How a List&lt;…&gt; column is stored (per row block)</text>
+<text x="50" y="487" font-size="12.5" fill="#191919" font-weight="700" text-anchor="start" xml:space="preserve">How a List&lt;…&gt; column is stored (per row block; offsets shown for a 1m daily file)</text>
 <text x="50" y="509" font-size="11.5" fill="#666666" font-weight="700" text-anchor="start" font-family="'SF Mono', Menlo, Consolas, monospace" xml:space="preserve">offsets</text>
 <rect x="128" y="496" width="54" height="20" rx="2" fill="#ecece8" stroke="#7a7a74" stroke-width="0.8"/>
 <text x="155" y="510" font-size="11" fill="#191919" font-weight="600" text-anchor="middle" font-family="'SF Mono', Menlo, Consolas, monospace" xml:space="preserve">0</text>
@@ -157,7 +170,7 @@
 <rect x="28" y="608" width="1384" height="300" rx="8" fill="#ffffff" stroke="#d6d6d1" stroke-width="1"/>
 <rect x="42" y="621" width="22" height="22" rx="11" fill="#191919" stroke="none" stroke-width="1"/>
 <text x="53" y="637" font-size="12" fill="#ffffff" font-weight="700" text-anchor="middle" xml:space="preserve">3</text>
-<text x="72" y="637" font-size="15" fill="#191919" font-weight="700" text-anchor="start" xml:space="preserve">Chunk (row block) layout: cut only at vShard-group edges (Rule 1, V-D7)</text>
+<text x="72" y="637" font-size="15" fill="#191919" font-weight="700" text-anchor="start" xml:space="preserve">Chunk (row block) layout in 1m daily files: cut only at vShard-group edges (Rule 1, V-D7)</text>
 <text x="50" y="670" font-size="12" fill="#191919" font-weight="700" text-anchor="start" xml:space="preserve">one (ws, metric, ns) run, rows in vShard order 0 … 2047  (B = 11)</text>
 <text x="50" y="688" font-size="11.5" fill="#666666" font-weight="400" text-anchor="start" xml:space="preserve">2^7 = 128 alignment groups of 16 vShards each; showing groups 0–15 of 128</text>
 <rect x="51.0" y="706" width="81.75" height="26" rx="2" fill="#ecece8" stroke="#7a7a74" stroke-width="0.7"/>
@@ -285,4 +298,5 @@
 <text x="1337.7565789473683" y="1188.5" font-size="10.5" fill="#191919" font-weight="600" text-anchor="middle" xml:space="preserve">other rows</text>
 <text x="50" y="1220" font-size="11.5" fill="#666666" font-weight="400" text-anchor="start" xml:space="preserve">Compression is local to a row block, so any block decodes on its own. Columns of schemas absent from the slice are near-zero null runs inside the range; the coalescer skips a large unneeded column only past coalesce-max-gap.</text>
 <text x="50" y="1237" font-size="11.5" fill="#666666" font-weight="400" text-anchor="start" xml:space="preserve">zstd is not used for samples (it defeats block-local random access). Block-major order needs a custom LayoutStrategy + segment sink (spike V-S2).</text>
+</g>
 </svg>
