@@ -444,7 +444,7 @@ s3://filodb-ds-<cell>-<region>/<root>/<dataset>/            (one bucket per regi
 - **Object count.** With `target-file-bytes = 1 GiB` and about 0.83 TB of 1m data per day (§23.2),
   size cuts give about 770 file pairs per day per cell (about 77 per workspace across ~10 workspaces),
   each holding about 104k series (≈ 80M distinct series a day): about 1,500 objects per day. Kept 35 days (Option 2), that is about
-  54k objects; Option 3's monthly files bring it to about 0.27M (§23.2). PUT cost is negligible.
+  54k objects; Option 3's monthly files bring it to about 0.13–0.14M (§23.2). PUT cost is negligible.
 - **Object tags** on every file: `tier`, `kind` (`series` or `data`), `res`, `day`, `generation`. They
   drive lifecycle expiry (§7.2).
 
@@ -454,7 +454,7 @@ With hashed paths, a day is no longer one prefix, so expiry is driven by **objec
 not prefix deletes.
 
 - **TTLs per tier are configuration** (§12.7, §20). Iteration 1 (Option 2) keeps 1m daily files for
-  35 days; the target (Option 3) adds 5m monthly files kept 2 years. Nothing in the
+  35 days; the target (Option 3) adds 15m monthly files kept 2 years. Nothing in the
   format, layout or reader assumes a particular retention.
 - **Primary mechanism: S3 lifecycle rules on tags.** One rule per tier, expiring objects by age, e.g.
   `tier=1m-daily` after `ttl + slack`.
@@ -471,7 +471,7 @@ not prefix deletes.
     the manifest. No bucket listing is needed.
   - It handles files whose object age doesn't match their data day, e.g. a resolution backfilled
     months later, by deleting them explicitly at the day's expiry.
-- **Adding a tier** (e.g. Option 3's 5m monthly files) applies to new periods. Older ones can be
+- **Adding a tier** (e.g. Option 3's 15m monthly files) applies to new periods. Older ones can be
   backfilled by a rollup job over an existing tier's files, S3 to S3, writing new files and a new
   manifest generation; nothing else is rewritten (§12.7).
 - **Old generations** are deleted after `generation-gc-grace` (24h). A new generation can reference
@@ -905,11 +905,11 @@ samples per day        = 40M series × 1,440                       = 57.6B
 blocks per day         = 57.6B ÷ 8k–16k (≈ 1 series per vShard)   ≈ 3.5–7M
 segments per block     = 20–40   (List offsets and elements, struct validity, per column)
 footer bytes per day   ≈ 3.5–7M × 20–40 × ~30 B                   ≈ 2–8 GB
-on every pod, 35 days  ≈ 74–294 GB;  phase 2 monthly 5m files add 0.6–1.2 TB
+on every pod, 35 days  ≈ 74–294 GB;  phase 2 monthly 15m files add 0.2–0.4 TB
 ```
 
-One day's footers alone were 4–16× the 512 MiB parsed-footer cache, and a 5m monthly series (8,640
-samples) fills an 8k block by itself. Size-only file cuts don't help: they regroup the same blocks
+One day's footers alone were 4–16× the 512 MiB parsed-footer cache, and a 15m monthly series (2,880
+samples) fills a third of an 8k block by itself. Size-only file cuts don't help: they regroup the same blocks
 into files. Three changes fix this:
 
 | Change | Effect (estimate) | Cost |
@@ -934,7 +934,7 @@ Only schemas present in the file become columns (§6), which keeps columns to ro
 
 Starting values to tune: data files `min-block-samples = 32k`, `max-block-samples = 128k`, alignment
 groups `block-align-bits = 7`; monthly period files (§12.7) `min-block-samples = 128k–256k`, because a
-series has 8,640 samples a month and monthly slices are large enough that edge over-read matters less;
+series has 2,880 samples a month at 15m and monthly slices are large enough that edge over-read matters less;
 series files `min-block-rows = 4k`, `max-block-rows = 64k`.
 
 ---
@@ -1165,13 +1165,13 @@ serves raw data for the last 7 days and these tiers beyond.
 |---|---|---|---|
 | Raw in Cassandra | 7 days | 7 days | 7 days |
 | Daily writer (D+1, about 02:00) | Raw resolution, no downsampling; TTL 2 years | 1m; TTL 35 days | 1m; TTL 35 days |
-| Monthly writer (every 30 days, +2h) | none | none yet; added later | 5m (or 15m) rolled up from the 1m files; 30-day files; TTL 2 years |
+| Monthly writer (every 30 days, +2h) | none | none yet; added later | 15m rolled up from the 1m files; 30-day files; TTL 2 years |
 | Who it's for | Customers who need full fidelity | Default | Default, once built |
 | History served beyond raw | 2 years | 35 days | 2 years |
-| Storage per cell (S3 Standard) | 1.3–1.5 PB, ~$31k–35k/month (raw ≈ 2.2–2.5× 1m, from the scrape-interval mix, §23.1) | ≈ 30 TB, ~$0.7k/month | ≈ 151–155 TB at 5m (~$3.5k); ≈ 71–76 TB at 15m (~$1.7k) |
+| Storage per cell (S3 Standard) | 1.3–1.5 PB, ~$31k–35k/month (raw ≈ 2.2–2.5× 1m, from the scrape-interval mix, §23.1) | ≈ 30 TB, ~$0.7k/month | ≈ 71–76 TB (~$1.7k/month) |
 | 30-day query, 2,000 series | ~1,900 GETs, 1.2–1.8 GB; ≈ 320 MB decoded per leaf | ~1,900 GETs, ≈ 0.6–0.7 GB; ≈ 145 MB decoded per leaf (§23.3) | same as Option 2 |
 | 90-day query, 2,000 series | ~5,300 GETs, 3.4–4.9 GB; ≈ 0.9 GB decoded per leaf: rejected by G8 at this cardinality, fits up to about 1,200 series | Beyond retention | ~2,000 GETs ending today (1m for 7–35 days, monthly beyond); ~260 fully monthly |
-| 2-year query | ~46k GETs and ≈ 8 GB decoded per leaf: rejected by G0 and G8 at this cardinality; low-cardinality queries fit | Beyond retention | ~3,400 GETs ending today; ≈ 0.8 GB (5m) or 0.36 GB (15m) decoded per leaf: at 2,000 series only 15m fits G8; long ranges use lower-cardinality pre-agg data |
+| 2-year query | ~46k GETs and ≈ 8 GB decoded per leaf: rejected by G0 and G8 at this cardinality; low-cardinality queries fit | Beyond retention | ~3,400 GETs ending today; ≈ 360 MB decoded per leaf for the query mix (within G8), ≈ 870 MB for histograms (fits up to about 1,200 series); long ranges use lower-cardinality pre-agg data |
 
 **Option 1, raw archive.** Kept for customers who ask for full-fidelity history, with an explicit
 trade-off: **they cannot always query the whole retained range at once.** There is no range cap;
@@ -1190,7 +1190,7 @@ data; longer history arrives with Option 3's monthly tier. Option 2 stays a stri
    adds the monthly tier; nothing is rewritten or re-tuned.
 2. **The monthly writer rolls up from the 1m files**, because raw data is gone after 7 days. The 35-day
    1m TTL covers a month plus job delay and rerun slack. The current downsamplers compose (min, max,
-   sum, count, last; avg from sum and count), so a 1m → 5m rollup gives the same values as downsampling
+   sum, count, last; avg from sum and count), so a 1m → 15m rollup gives the same values as downsampling
    raw.
 3. **The monthly tier can start from the 1m files still retained** (the last 35 days) when it is turned
    on; it has no older history to backfill.
@@ -1206,7 +1206,7 @@ tiers = [
   { name = "raw-archive", source = "raw",      resolution = "raw", period = 1d,  ttl = 730d, enabled = false,
     workspaces = [] }                                                            # Option 1
   { name = "1m-daily",    source = "raw",      resolution = "1m",  period = 1d,  ttl = 35d }  # Options 2 and 3
-  { name = "5m-monthly",  source = "1m-daily", resolution = "5m",  period = 30d, ttl = 730d, enabled = false }  # Option 3
+  { name = "15m-monthly", source = "1m-daily", resolution = "15m", period = 30d, ttl = 730d, enabled = false }  # Option 3
 ]
 ```
 
@@ -1232,8 +1232,9 @@ from other generations (§7.2 GC); per-file shredding and schemas; explicit time
 a reader that works in spans, not days (§14.5).
 
 **To work out later**
-- Period length and resolution per tier (5m or 15m); over-read for short ranges inside a period file.
-- Row-block sizes for period files: a series has 8,640 samples a month at 5m, so blocks are sized by
+- Period length per tier; over-read for short ranges inside a period file. Resolution is 15m for the
+  monthly tier, and 1m is the minimum for days 7–35 (no coarser daily tier).
+- Row-block sizes for period files: a series has 2,880 samples a month at 15m, so blocks are sized by
   samples (`min-block-samples` 128k–256k), not by vShard group, to keep footers bounded (§10.1).
 - Manifests: a period manifest that supersedes its days, with an atomic switch, recording its source
   days' generations so that a later rerun of one day makes the reader fall back to daily files until
@@ -1833,7 +1834,9 @@ flowchart LR
   daily and monthly tiers running alongside Cassandra DS. Until then Cassandra DS keeps serving every
   downsampled query there, so users never lose history in the switch. With iteration 1 (Option 2) the
   store holds only 35 days, so cutover of existing cells in practice follows Option 3's monthly tier
-  (§12.7) and enough months of it to match the cell's current retention (183 days at 5m today).
+  (§12.7) and enough months of it to match the cell's current retention (183 days at 5m today). Beyond
+  35 days the store serves 15m, not today's 5m, so cutover also needs agreement that 15m is acceptable
+  for that range (V-O26).
 - **Out of scope:** the cutover itself (routing between stores, decommission). Nothing here blocks it:
   the store builds history while dual-writing, per-day generations allow writing history after the
   fact, and the Phase 1 tooling is reusable.
@@ -1941,7 +1944,7 @@ filodb.vortex-downsample {
     { name = "raw-archive", source = "raw",      resolution = "raw", period = 1d,  ttl = 730d,
       enabled = false, workspaces = [] }                                         # Option 1
     { name = "1m-daily",    source = "raw",      resolution = "1m",  period = 1d,  ttl = 35d }  # Options 2 and 3
-    { name = "5m-monthly",  source = "1m-daily", resolution = "5m",  period = 30d, ttl = 730d,
+    { name = "15m-monthly", source = "1m-daily", resolution = "15m", period = 30d, ttl = 730d,
       enabled = false }                                                          # Option 3
   ]
   query-sharding {
@@ -2027,14 +2030,14 @@ single logical `labels` view in the reader library.
 | # | Open | Notes |
 |---|---|---|
 | | **From the capacity and layout review (2026-12-30), highest priority first** | |
-| V-O28 | **Decoded histogram size.** A decoded exponential histogram is about 260 B per point (180–340 B at 20–40 buckets), 16× a counter, so histograms decide which queries fit G8 (512 MiB per leaf) and how much native memory a cold peak needs: ≈ 3.6 GB per pod for 30-day histogram queries at 10 QPS, ≈ 1.1 GB per leaf for a 1-year 2,000-series histogram query (§23.3, §23.4) | Highest. Options: a compact decoded form (keep FiloDB's bucket-delta formats across the handoff, V-D9), histogram range functions in Rust, or a G8 that counts histograms separately. Measure in V-S4 |
+| V-O28 | **Decoded histogram size.** A decoded exponential histogram is about 260 B per point (180–340 B at 20–40 buckets), 16× a counter, so histograms decide which queries fit G8 (512 MiB per leaf) and how much native memory a cold peak needs: ≈ 3.6 GB per pod for 30-day histogram queries at 10 QPS, ≈ 0.6 GB per leaf for a 1-year 2,000-series histogram query even with 15m monthly files (§23.3, §23.4) | Highest. Options: a compact decoded form (keep FiloDB's bucket-delta formats across the handoff, V-D9), histogram range functions in Rust, or a G8 that counts histograms separately. Measure in V-S4 |
 | V-O29 | **Histograms are 65–76% of the bytes**, but iteration 1 skips them (§11), so it stores and exercises only a quarter to a third of the eventual data. Bytes per point, storage, bandwidth and latency projections all hinge on the histogram encoding | High. Measure histogram bytes per point (built-in cascades vs a custom encoding) early, before sizing Phase 1; add histogram queries to the load test as soon as §11 lands |
 | V-O30 | **Series churn:** ~80M distinct series a day and 400M+ a month against 40M active. Doubles rows, labels and series tails per day; in monthly files a query matching 2,000 series per day matches about 10k distinct series per file, so rows, part keys handed to the JVM, cross-day alignment work and series-count limits (G2, G5) scale with distinct series over the range | High. Size G2/G5 and JVM part-key memory for distinct series over a range, not per day; measure distinct series per month per metric; consider whether monthly files should merge short-lived series |
 | V-O31 | **Per-pod metadata exceeds the budget at the high end:** with churn, series tails are ≈ 90–340 MB per day, ≈ 4–13 GB per pod for 35 days against the proposed 8 GB (V-S3); monthly files with 400M+ rows each add more in phase 2 | Medium. Larger series row blocks, fewer zone stats, or loading series tails lazily per workspace; gate in V-S3 |
 | V-O32 | **Series-file slices over-read.** Series row blocks are 4k–64k rows and are not cut at vShard-group edges (§8.1), and a block's segments decode whole, so a leaf's series GET fetches whole blocks: up to about N× (32×) the labels it needs. Small in bytes, but on the latency path, since the series file is read first | Medium. Cut series blocks at vShard-group edges as the data file does (Rule 1), with a smaller row minimum; measure label bytes per leaf in V-S5 |
 | V-O33 | **Few zones per series file:** about 104k series per file and 4k–64k rows per zone give only about 2–26 zones (§8.5), so zone maps and the sparse key index prune little; almost all narrowing comes from run ends inside the slice | Medium; tied to V-O32. Smaller series blocks raise zone count and footer size together (V-O31) |
 | V-O34 | **Zone-map placement:** writing the series file's zone-map segments next to the footer, so they land in the tail pack (§8.5), is a custom layout choice like block-major order | Medium-low. Add to spike V-S2's scope; fallback: fetch zone maps on first use |
-| V-O35 | **Long-range query policy.** High-cardinality raw-histogram queries over long ranges are expected to hit G8 (1-year histograms fit up to about 900 series, §23.4); users are expected to query lower-cardinality pre-agg data for long ranges | Low. Clear limit errors that point to pre-agg data; consider planner hints or routing to pre-agg or 15m tiers |
+| V-O35 | **Long-range query policy.** High-cardinality raw-histogram queries over long ranges are expected to hit G8 (1-year histograms fit up to about 1,800 series, 2-year up to about 1,200, §23.4); users are expected to query lower-cardinality pre-agg data for long ranges | Low. Clear limit errors that point to pre-agg data; consider planner hints or routing to pre-agg or 15m tiers |
 | | **Earlier opens** | |
 | V-O1 | Real capacity numbers: bytes per sample with Vortex encodings, footers and tail-pack size at about 770 file pairs per day, GETs and bytes per query class, objects. §23 is a first projection from a 50 TiB baseline. | After V-S2, V-S3 and V-S5 |
 | V-O2 | ~~Window sections in one file per resolution, or day-major order?~~ | **Resolved:** one span per file pair (V-D16); no sub-day windows |
@@ -2061,7 +2064,7 @@ single logical `labels` view in the reader library.
 | V-O23 | ~~Floor for small workspaces~~ | **Resolved:** with ~10 workspaces per cell, the partly filled file set per workspace adds about 10 file sets per day, under 1.5% (§21.2) |
 | V-O24 | Weekly or monthly compaction to cut GETs on long-range queries (§12.7): periods, manifests, reruns, retention, cache effects | To be detailed in a later iteration |
 | V-O27 | Compliance (§12.8): whether some requests need sample values physically removed before the next data-file rewrite or expiry; ledger format and ownership; purging pods' caches on generation swap | Decide with the compliance owners |
-| V-O26 | Retention tiers (§12.7): Option 1 raw archive for chosen workspaces, bounded by per-query limits; Option 2 (1m daily, 35 days) now; Option 3 (plus monthly 5m or 15m, 2 years) as the target; three-tier stitching in the planner | Option 2 now; Option 3 to be detailed |
+| V-O26 | Retention tiers (§12.7): Option 1 raw archive for chosen workspaces, bounded by per-query limits; Option 2 (1m daily, 35 days) now; Option 3 (plus 15m monthly, 2 years; 1m is the minimum for days 7–35) as the target. Beyond 35 days users get 15m instead of today's 5m; three-tier stitching in the planner | Option 2 now; Option 3 to be detailed |
 | V-O25 | ~~Fetch a slice's series and sample ranges in one GET~~ | **Not applicable:** series and data are separate files (V-D4), so a slice is 2 GETs per day |
 
 ### Risks
@@ -2235,7 +2238,7 @@ A first projection in two **retention phases**:
 - **Retention phase 1 (35 days):** what is built first, Option 2 in §12.7: 1m daily files kept 35 days,
   raw data in Cassandra for 7 days.
 - **Retention phase 2 (2 years):** once the monthly tier has built two years of history, Option 3 in
-  §12.7: phase 1 plus 5m monthly files kept 2 years. Rough.
+  §12.7: phase 1 plus 15m monthly files kept 2 years. Rough.
 
 All numbers are to be replaced by measurements (V-O1).
 
@@ -2255,9 +2258,9 @@ per-pod reads and decoded bytes per leaf at a fully cold 10 QPS peak. Projection
 | Raw scrape intervals | 50% at 60s, 25% at 30s, 25% at 10s: about 2.5× the points of 1m | Current deployments |
 | Workspaces and namespaces | ~10 workspaces per cell, 10–20 namespaces each (100–200 per cell) | Current estimate |
 | Raw retention | 7 days, in Cassandra | §12.7 |
-| Tiers | Phase 1: 1m daily files, TTL 35 days. Phase 2: plus 5m monthly files (30-day spans), TTL 2 years | §12.7 |
+| Tiers | Phase 1: 1m daily files, TTL 35 days. Phase 2: plus 15m monthly files (30-day spans), TTL 2 years. 1m is the minimum resolution for days 7–35 | §12.7 |
 | Queries | 2,000 distinct series with data on each day (one metric in one namespace), in the query mix above. Phase 1: a 30-day query. Phase 2: a 90-day and a 1-year query ending now | Given |
-| Long-range expectation | High-cardinality queries over raw histograms are **expected** to hit the per-query limits. Users query lower-cardinality pre-agg data for long ranges | Given |
+| Long-range expectation | Per-query limits are acceptable for longer ranges: high-cardinality histogram queries are **expected** to hit them. Users query lower-cardinality pre-agg data for long ranges | Given |
 | Peak query load | **10 QPS** of such queries, fully cold | Given |
 | Pods and query shards | 32 pods, N = 32, so 32 leaves per query (full fan-out, V-D15) | V-D14 |
 | Per-pod resources | 10 Gbit/s network, ~4,000 GET/s budget, 250 GiB segment cache, **12 GiB native memory** (§20); G8 = 512 MiB decoded per leaf | §16, §20 |
@@ -2280,6 +2283,7 @@ weight units            = 183 days × 1 (5m) + 30 days × 5 (1m) = 333
 1m day                  ≈ 0.83 TB  =  40M × 1,440 = 57.6B points  →  ≈ 14.4 B per point
 per series-day (1m)     = 0.83 TB / 80M                         ≈ 10.4 KB
 per series-day (5m)     = 165 GB / 80M                          ≈ 2.1 KB
+per series-day (15m)    = 2.1 KB / 3                            ≈ 0.7 KB   (query mix ≈ 0.63–0.77 KB)
 ```
 
 **By schema,** in relative bytes per point (columns, ≈ 1–2 B per histogram bucket), solved against the
@@ -2300,12 +2304,12 @@ per series-day (5m)     = 165 GB / 80M                          ≈ 2.1 KB
 |---|---|---|
 | 1m daily data files, 35 days | 35 × 0.83 TB ≈ 29 TB | 29 TB |
 | 1m daily series files | 80M × (150–500 B labels + ~20 B other columns) ≈ 14–42 GB per day, 2–5%: ≈ 0.5–1.5 TB | 0.5–1.5 TB |
-| 5m monthly data files, 2 years | — | 730 × 165 GB ≈ 120 TB (40 TB at 15m) |
-| 5m monthly series files | — | 400M+ × 170–520 B ≈ 70–210 GB per month × 24 ≈ 1.7–5 TB |
-| **Total** | **≈ 30 TB, ~$0.7k/month** | **≈ 151–155 TB, ~$3.5k/month** (≈ 71–76 TB, ~$1.7k at 15m) |
+| 15m monthly data files, 2 years | — | 730 × 55 GB ≈ 40 TB |
+| 15m monthly series files | — | 400M+ × 170–520 B ≈ 70–210 GB per month × 24 ≈ 1.7–5 TB |
+| **Total** | **≈ 30 TB, ~$0.7k/month** | **≈ 71–76 TB, ~$1.7k/month** |
 | Iteration 1 (no histograms, §11) | ≈ 7–10 TB: histograms are 65–76% of the bytes | — |
-| Objects | ~770 file pairs/day × 35 days ≈ 54k objects | + ~4,600 monthly pairs × 24 months ≈ 0.27M objects |
-| Per-pod share vs 250 GiB segment cache (§16) | ≈ 0.95 TB | ≈ 4.8 TB |
+| Objects | ~770 file pairs/day × 35 days ≈ 54k objects | + ~1,600–1,750 monthly pairs × 24 months ≈ 0.13–0.14M objects |
+| Per-pod share vs 250 GiB segment cache (§16) | ≈ 0.95 TB | ≈ 2.3 TB |
 
 **Findings**
 - **The segment cache holds a working set, not the partition,** in both phases, so hit rates
@@ -2314,7 +2318,7 @@ per series-day (5m)     = 165 GB / 80M                          ≈ 2.1 KB
   third of the bytes the store will hold once histograms land (§11); sizing must use the full mix.
 - **Churn makes labels visible.** At ~80M distinct series a day and 150–500 B each, series files are
   2–5% of a day, not under 1%; monthly files store each series' labels once, but 400M+ series a month
-  keeps them at 1–4% of the monthly tier.
+  keeps them at 4–11% of the 15m monthly tier.
 
 ### 23.3 Retention phase 1: 30-day query (2,000 series, 32 leaves)
 
@@ -2364,56 +2368,63 @@ budget and reads about 15–20% of the pod network, while decoded histograms (ab
 
 ### 23.4 Retention phase 2: 90-day and 1-year queries (2,000 series, 32 leaves, rough)
 
+Monthly files are 15m; days 7–35 stay at 1m, the minimum resolution for that range.
+
 | | 90 days ending now | 1 year ending now |
 |---|---|---|
-| Files read | 28 daily 1m + 2–3 monthly 5m | 28 daily 1m + 11–12 monthly 5m |
+| Files read | 28 daily 1m + 2–3 monthly 15m | 28 daily 1m + 11–12 monthly 15m |
 | GETs per leaf | 28 × 2 + ~3 × 2 ≈ 62 | 28 × 2 + ~12 × 2 ≈ 80 |
 | Cold GETs per query | ≈ 2,000 | ≈ 2,560 |
-| Bytes per query | 1m: 2,000 × 28 × 9.4–11.7 KB ≈ 0.53–0.66 GB; 5m (whole months): 2,000 × 60–90 × 1.9–2.3 KB ≈ 0.23–0.41 GB; **≈ 0.8–1.1 GB** | 1m ≈ 0.53–0.66 GB; 5m: 2,000 × 330–360 × 1.9–2.3 KB ≈ 1.25–1.66 GB; **≈ 1.8–2.3 GB** |
-| Bytes per data GET | ≈ 0.65 MB (daily), ≈ 3.6–4.3 MB (monthly) | same |
-| Points per leaf | 1.26M (1m) + 0.54–0.81M (5m) ≈ 1.8–2.1M | 1.26M + 3.0–3.2M ≈ 4.2–4.5M |
-| Decoded per leaf, query mix (108 B) | ≈ 195–225 MB | ≈ 455–485 MB |
-| Decoded per leaf, histograms (260 B) | ≈ 470–540 MB: at G8 | ≈ 1.1–1.2 GB: **over G8** |
-| Within G0 and G8 | Mix yes; histograms at the limit | Mix just; histograms fit up to ≈ 900 series |
+| Bytes per query | 1m: 2,000 × 28 × 9.4–11.7 KB ≈ 0.53–0.66 GB; 15m (whole months): 2,000 × 60–90 × 0.63–0.77 KB ≈ 0.08–0.14 GB; **≈ 0.6–0.8 GB** | 1m ≈ 0.53–0.66 GB; 15m: 2,000 × 330–360 × 0.63–0.77 KB ≈ 0.42–0.55 GB; **≈ 0.95–1.2 GB** |
+| Bytes per data GET | ≈ 0.65 MB (daily), ≈ 1.2–1.4 MB (monthly) | same |
+| Points per leaf | 1.26M (1m) + 0.18–0.27M (15m) ≈ 1.45–1.55M | 1.26M + 0.99–1.08M ≈ 2.25–2.35M |
+| Decoded per leaf, query mix (108 B) | ≈ 155–165 MB | ≈ 245–255 MB |
+| Decoded per leaf, histograms (260 B) | ≈ 375–400 MB | ≈ 585–610 MB: **over G8** |
+| Within G0 and G8 | Yes, histograms included | Mix yes; histograms fit up to ≈ 1,800 series |
 | 10 QPS cold: GET rate | ≈ 20,000 GET/s, 625 per pod (~16%), ~$29/h | ≈ 25,600 GET/s, 800 per pod (~20%), ~$37/h |
-| 10 QPS cold: bytes | ≈ 8–11 GB/s cell-wide, 240–335 MB/s per pod | ≈ 18–23 GB/s cell-wide, 0.56–0.72 GB/s per pod (4.5–5.8 Gbit/s) |
-| 10 QPS cold: decode memory per pod | ≈ 2–2.3 GB | ≈ 4.6–4.9 GB, within 12 GiB |
-| Cold latency, low load | ≈ 0.4–0.7 s p50 | ≈ 0.45–0.8 s p50 (larger monthly slices) |
+| 10 QPS cold: bytes | ≈ 6–8 GB/s cell-wide, 190–250 MB/s per pod | ≈ 9.5–12 GB/s cell-wide, 300–375 MB/s per pod (2.4–3 Gbit/s) |
+| 10 QPS cold: decode memory per pod | ≈ 1.6–1.7 GB | ≈ 2.5 GB, within 12 GiB |
+| Cold latency, low load | ≈ 0.4–0.7 s p50 | ≈ 0.4–0.7 s p50 |
+
+A **2-year** query ending now (Option 3, §12.7) reads about 3,400 GETs and decodes about 360 MB per
+leaf for the query mix; histograms decode about 870 MB and fit up to about 1,200 series.
 
 **Findings**
 - **Monthly files keep GETs nearly flat with range:** a year costs about 30% more GETs than 90 days.
   Bytes and decoded memory, not GETs, grow with range.
-- **Long ranges are for lower-cardinality data.** At 2,000 series a year of the query mix just fits
-  G8 and a year of histograms does not (fits up to about 900 series). As expected, long-range users
-  query pre-agg data with fewer series; 15m monthly files cut monthly points 3×.
+- **The 1m files for days 7–35 set the floor.** They are about 85% of a 90-day query's bytes and more
+  than half of a 1-year query's points. 1m is the minimum resolution for that range, so this floor
+  stays; 15m monthly files already cut everything beyond it 3× against 5m.
+- **Per-query limits bound long ranges, as intended.** At 2,000 series the query mix fits every range
+  up to 2 years. High-cardinality histogram queries hit G8 beyond about 90 days (1 year: up to about
+  1,800 series; 2 years: about 1,200), which is acceptable: long-range users query lower-cardinality
+  pre-agg data.
 - **Churn multiplies distinct series per monthly file.** With ~400M+ distinct series a month against
   ~80M a day, a query matching 2,000 series per day matches about 10k distinct series in each monthly
   file, each with a fifth of a month of data. Bytes and points are unchanged, but rows, part keys
   handed to the JVM and series-count limits (G2, G5) scale with distinct series over the range (V-O30).
-- **The 1m files for days 7–35 are most of a 90-day query's bytes** (about two thirds). A 5m daily tier for
-  those days (TTL 35 days, about +6 TB) would cut bytes and points for that range 5×; to decide with
-  phase 2 (V-O26).
-- **Per-pod network is no longer close to its limit:** about 0.7 GB/s at a cold 1-year peak, against
-  1.25 GB/s.
+- **Per-pod network is far from its limit:** under 0.4 GB/s at a cold 1-year peak, against 1.25 GB/s.
 
 ### 23.5 Takeaways
 
 1. **Retention phase 1 is small:** about 30 TB and $0.7k per month per cell, with 35 days of history
-   beyond raw data. Phase 2 adds two years of 5m history for about 151–155 TB in total (~$3.5k/month).
+   beyond raw data. Phase 2 adds two years of 15m history for about 71–76 TB in total (~$1.7k/month).
 2. **Histograms are two-thirds to three-quarters of the bytes** and about 16× a counter's decoded
    memory per point. Iteration 1, which skips them, sizes only a quarter to a third of the store.
 3. **GETs and bandwidth are not the bottleneck** in either phase (about 1,900 GETs and 0.6–0.7 GB for a
-   30-day query; 2,000–2,600 GETs and 0.8–2.3 GB for 90 days to 1 year); **decode memory is**, through
+   30-day query; 2,000–2,600 GETs and 0.6–1.2 GB for 90 days to 1 year); **decode memory is**, through
    G8 per leaf and native memory per pod (12 GiB).
-4. **The 2,000-series reference queries fit the per-query limits** in the query mix, the 1-year one
-   only just. High-cardinality or long-range histogram queries hit G8, as expected; long ranges are
-   served from lower-cardinality pre-agg data.
-5. **Cold latency is about 0.35–0.8 s p50 at low load** across these queries, and about 0.6–1.2 s at a
+4. **The 2,000-series reference queries fit the per-query limits** in the query mix at every range.
+   High-cardinality histogram queries over long ranges hit G8, as intended; long ranges are served
+   from lower-cardinality pre-agg data.
+5. **Cold latency is about 0.35–0.7 s p50 at low load** across these queries, and about 0.6–1.2 s at a
    fully cold 10 QPS peak.
-6. **The segment cache holds a working set,** about 0.95 TB per pod in phase 1 and 4.8 TB in phase 2
+6. **The segment cache holds a working set,** about 0.95 TB per pod in phase 1 and 2.3 TB in phase 2
    against 250 GiB; hit rates need measuring.
 7. **Churn** (~80M distinct series a day, 400M+ a month) doubles rows, labels and series tails against
-   the 40M active series, and multiplies distinct series per query over monthly files (V-O30).
+   the 40M active series, and multiplies distinct series per query over monthly files (V-O30). At 15m,
+   monthly series files are 4–11% of the monthly tier.
+8. **Beyond 35 days users get 15m, not today's 5m** (§19, V-O26).
 
 ---
 
