@@ -585,6 +585,10 @@ sequenceDiagram
 
 ## 8. Series File
 
+![Series file layout: layout tree, where the pruning stats live, block-major byte order and the lookup steps that use each stat](images/vortex-series-file-layout.svg)
+
+*The series file's Vortex layouts (zoned → chunked → struct), its columns and encodings, and where each pruning statistic lives: the manifest, `filodb.meta` and zone maps are cached metadata, and the per-row columns come with the slice's one GET.*
+
 ### 8.1 Columns
 
 | Column | Logical type | Expected encodings (built-in) | Purpose |
@@ -728,6 +732,10 @@ inside a file must therefore be cheap and must not read the key columns of the w
 ---
 
 ## 9. Data File and Encodings
+
+![Data file layout: layout tree, block directory and lazy footer, row blocks cut at vShard-group edges, block-major byte order](images/vortex-data-file-layout.svg)
+
+*The data file has no zone maps. Its row blocks are cut only at vShard-group edges, so leaf slices stay block-aligned for N ≤ 128. The block directory in the tail pack maps a slice to one byte range, and the footer loads lazily.*
 
 ### 9.1 Shape
 

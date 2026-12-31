@@ -1,0 +1,320 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1440" height="1250" viewBox="0 0 1440 1250" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" role="img" aria-label="Series file layout: Vortex layout tree, block-major byte order and where pruning stats live">
+<rect width="1440" height="1250" fill="#f6f6f4"/>
+<defs><marker id="arr" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#666666"/></marker></defs>
+<text x="28" y="42" font-size="22" fill="#191919" font-weight="700" text-anchor="start" xml:space="preserve">Series file  ·  &lt;file&gt;.&lt;res&gt;.series.vortex</text>
+<text x="28" y="66" font-size="13.5" fill="#666666" font-weight="400" text-anchor="start" xml:space="preserve">One row per series with data in the tier, sorted by (ws, metric, ns, vShard, canonicalLabels). Read first; about 1% of a pair's bytes; the only file compliance rewrites touch (§8, §12.8).</text>
+<rect x="28" y="82" width="12" height="12" rx="2" fill="#e3eefb" stroke="#257de0" stroke-width="1"/>
+<text x="46" y="92" font-size="11.5" fill="#666666" font-weight="400" text-anchor="start" xml:space="preserve">sort key / routing</text>
+<rect x="173.2" y="82" width="12" height="12" rx="2" fill="#ecece8" stroke="#7a7a74" stroke-width="1"/>
+<text x="191.2" y="92" font-size="11.5" fill="#666666" font-weight="400" text-anchor="start" xml:space="preserve">ids &amp; hashes</text>
+<rect x="280.0" y="82" width="12" height="12" rx="2" fill="#efe6fb" stroke="#8a4fd8" stroke-width="1"/>
+<text x="298.0" y="92" font-size="11.5" fill="#666666" font-weight="400" text-anchor="start" xml:space="preserve">labels (Variant)</text>
+<rect x="412.4" y="82" width="12" height="12" rx="2" fill="#fcebdc" stroke="#d9701c" stroke-width="1"/>
+<text x="430.4" y="92" font-size="11.5" fill="#666666" font-weight="400" text-anchor="start" xml:space="preserve">per-series stats / pruning stats</text>
+<rect x="647.2" y="82" width="12" height="12" rx="2" fill="#e4e4df" stroke="#3d3d3a" stroke-width="1"/>
+<text x="665.2" y="92" font-size="11.5" fill="#666666" font-weight="400" text-anchor="start" xml:space="preserve">layout &amp; footer metadata</text>
+<rect x="28" y="110" width="800" height="530" rx="8" fill="#ffffff" stroke="#d6d6d1" stroke-width="1"/>
+<rect x="42" y="123" width="22" height="22" rx="11" fill="#191919" stroke="none" stroke-width="1"/>
+<text x="53" y="139" font-size="12" fill="#ffffff" font-weight="700" text-anchor="middle" xml:space="preserve">1</text>
+<text x="72" y="139" font-size="15" fill="#191919" font-weight="700" text-anchor="start" xml:space="preserve">Logical layout tree (Vortex layouts → columns)</text>
+<text x="50" y="172" font-size="11" fill="#666666" font-weight="700" text-anchor="start" xml:space="preserve">layout / column</text>
+<text x="358" y="172" font-size="11" fill="#666666" font-weight="700" text-anchor="start" xml:space="preserve">type</text>
+<text x="428" y="172" font-size="11" fill="#666666" font-weight="700" text-anchor="start" xml:space="preserve">expected encoding</text>
+<line x1="46" y1="179" x2="810" y2="179" stroke="#d6d6d1" stroke-width="1"/>
+<text x="50" y="200" font-size="12" fill="#191919" font-weight="700" text-anchor="start" font-family="'SF Mono', Menlo, Consolas, monospace" xml:space="preserve">zoned</text>
+<text x="358" y="200" font-size="11.5" fill="#666666" font-weight="400" text-anchor="start" font-style="italic" xml:space="preserve">per-zone stats on every column: min, max, null count, distinct count</text>
+<line x1="56" y1="205" x2="56" y2="216.5" stroke="#b5b5af" stroke-width="1"/>
+<line x1="56" y1="216.5" x2="66" y2="216.5" stroke="#b5b5af" stroke-width="1"/>
+<text x="72" y="220.5" font-size="12" fill="#191919" font-weight="700" text-anchor="start" font-family="'SF Mono', Menlo, Consolas, monospace" xml:space="preserve">chunked</text>
+<text x="358" y="220.5" font-size="11.5" fill="#666666" font-weight="400" text-anchor="start" font-style="italic" xml:space="preserve">one chunk = one row block = one zone · 4k–64k rows, cut at vShard edges</text>
+<line x1="78" y1="225.5" x2="78" y2="237.0" stroke="#b5b5af" stroke-width="1"/>
+<line x1="78" y1="237.0" x2="88" y2="237.0" stroke="#b5b5af" stroke-width="1"/>
+<text x="94" y="241.0" font-size="12" fill="#191919" font-weight="700" text-anchor="start" font-family="'SF Mono', Menlo, Consolas, monospace" xml:space="preserve">struct</text>
+<text x="358" y="241.0" font-size="11.5" fill="#666666" font-weight="400" text-anchor="start" font-style="italic" xml:space="preserve">one child per column; each compressed per row block</text>
+<line x1="100" y1="246.0" x2="100" y2="257.5" stroke="#b5b5af" stroke-width="1"/>
+<line x1="100" y1="257.5" x2="110" y2="257.5" stroke="#b5b5af" stroke-width="1"/>
+<rect x="112" y="248.5" width="24.8" height="17" rx="3" fill="#e3eefb" stroke="#257de0" stroke-width="0.8"/>
+<text x="117" y="261.5" font-size="12" fill="#257de0" font-weight="600" text-anchor="start" font-family="'SF Mono', Menlo, Consolas, monospace" xml:space="preserve">ws</text>
+<text x="358" y="261.5" font-size="11.5" fill="#191919" font-weight="400" text-anchor="start" font-family="'SF Mono', Menlo, Consolas, monospace" xml:space="preserve">Utf8</text>
+<text x="428" y="261.5" font-size="11.5" fill="#666666" font-weight="400" text-anchor="start" xml:space="preserve">Constant (files are per workspace)</text>
+<line x1="100" y1="246.0" x2="100" y2="278.0" stroke="#b5b5af" stroke-width="1"/>
+<line x1="100" y1="278.0" x2="110" y2="278.0" stroke="#b5b5af" stroke-width="1"/>
+<rect x="112" y="269.0" width="54.400000000000006" height="17" rx="3" fill="#e3eefb" stroke="#257de0" stroke-width="0.8"/>
+<text x="117" y="282.0" font-size="12" fill="#257de0" font-weight="600" text-anchor="start" font-family="'SF Mono', Menlo, Consolas, monospace" xml:space="preserve">metric</text>
+<text x="358" y="282.0" font-size="11.5" fill="#191919" font-weight="400" text-anchor="start" font-family="'SF Mono', Menlo, Consolas, monospace" xml:space="preserve">Utf8</text>
+<text x="428" y="282.0" font-size="11.5" fill="#666666" font-weight="400" text-anchor="start" xml:space="preserve">Dict, run-end on codes</text>
+<line x1="100" y1="246.0" x2="100" y2="298.5" stroke="#b5b5af" stroke-width="1"/>
+<line x1="100" y1="298.5" x2="110" y2="298.5" stroke="#b5b5af" stroke-width="1"/>
+<rect x="112" y="289.5" width="24.8" height="17" rx="3" fill="#e3eefb" stroke="#257de0" stroke-width="0.8"/>
+<text x="117" y="302.5" font-size="12" fill="#257de0" font-weight="600" text-anchor="start" font-family="'SF Mono', Menlo, Consolas, monospace" xml:space="preserve">ns</text>
+<text x="358" y="302.5" font-size="11.5" fill="#191919" font-weight="400" text-anchor="start" font-family="'SF Mono', Menlo, Consolas, monospace" xml:space="preserve">Utf8</text>
+<text x="428" y="302.5" font-size="11.5" fill="#666666" font-weight="400" text-anchor="start" xml:space="preserve">Dict + run-end (sorted in metric run)</text>
+<line x1="100" y1="246.0" x2="100" y2="319.0" stroke="#b5b5af" stroke-width="1"/>
+<line x1="100" y1="319.0" x2="110" y2="319.0" stroke="#b5b5af" stroke-width="1"/>
+<rect x="112" y="310.0" width="54.400000000000006" height="17" rx="3" fill="#e3eefb" stroke="#257de0" stroke-width="0.8"/>
+<text x="117" y="323.0" font-size="12" fill="#257de0" font-weight="600" text-anchor="start" font-family="'SF Mono', Menlo, Consolas, monospace" xml:space="preserve">vShard</text>
+<text x="358" y="323.0" font-size="11.5" fill="#191919" font-weight="400" text-anchor="start" font-family="'SF Mono', Menlo, Consolas, monospace" xml:space="preserve">u16</text>
+<text x="428" y="323.0" font-size="11.5" fill="#666666" font-weight="400" text-anchor="start" xml:space="preserve">Run-end (≤ 2^B runs per ws·metric·ns)</text>
+<line x1="100" y1="246.0" x2="100" y2="339.5" stroke="#b5b5af" stroke-width="1"/>
+<line x1="100" y1="339.5" x2="110" y2="339.5" stroke="#b5b5af" stroke-width="1"/>
+<rect x="112" y="330.5" width="84.0" height="17" rx="3" fill="#ecece8" stroke="#7a7a74" stroke-width="0.8"/>
+<text x="117" y="343.5" font-size="12" fill="#191919" font-weight="600" text-anchor="start" font-family="'SF Mono', Menlo, Consolas, monospace" xml:space="preserve">coloc_hash</text>
+<text x="358" y="343.5" font-size="11.5" fill="#191919" font-weight="400" text-anchor="start" font-family="'SF Mono', Menlo, Consolas, monospace" xml:space="preserve">u64</text>
+<text x="428" y="343.5" font-size="11.5" fill="#666666" font-weight="400" text-anchor="start" xml:space="preserve">Flat</text>
+<line x1="100" y1="246.0" x2="100" y2="360.0" stroke="#b5b5af" stroke-width="1"/>
+<line x1="100" y1="360.0" x2="110" y2="360.0" stroke="#b5b5af" stroke-width="1"/>
+<rect x="112" y="351.0" width="32.2" height="17" rx="3" fill="#ecece8" stroke="#7a7a74" stroke-width="0.8"/>
+<text x="117" y="364.0" font-size="12" fill="#191919" font-weight="600" text-anchor="start" font-family="'SF Mono', Menlo, Consolas, monospace" xml:space="preserve">row</text>
+<text x="358" y="364.0" font-size="11.5" fill="#191919" font-weight="400" text-anchor="start" font-family="'SF Mono', Menlo, Consolas, monospace" xml:space="preserve">u32</text>
+<text x="428" y="364.0" font-size="11.5" fill="#666666" font-weight="400" text-anchor="start" xml:space="preserve">Sequence (≈ 0 B); join key to data file</text>
+<line x1="100" y1="246.0" x2="100" y2="380.5" stroke="#b5b5af" stroke-width="1"/>
+<line x1="100" y1="380.5" x2="110" y2="380.5" stroke="#b5b5af" stroke-width="1"/>
+<rect x="112" y="371.5" width="91.4" height="17" rx="3" fill="#ecece8" stroke="#7a7a74" stroke-width="0.8"/>
+<text x="117" y="384.5" font-size="12" fill="#191919" font-weight="600" text-anchor="start" font-family="'SF Mono', Menlo, Consolas, monospace" xml:space="preserve">series_hash</text>
+<text x="358" y="384.5" font-size="11.5" fill="#191919" font-weight="400" text-anchor="start" font-family="'SF Mono', Menlo, Consolas, monospace" xml:space="preserve">u64</text>
+<text x="428" y="384.5" font-size="11.5" fill="#666666" font-weight="400" text-anchor="start" xml:space="preserve">Flat; hash of all labels</text>
+<line x1="100" y1="246.0" x2="100" y2="401.0" stroke="#b5b5af" stroke-width="1"/>
+<line x1="100" y1="401.0" x2="110" y2="401.0" stroke="#b5b5af" stroke-width="1"/>
+<rect x="112" y="392.0" width="61.800000000000004" height="17" rx="3" fill="#ecece8" stroke="#7a7a74" stroke-width="0.8"/>
+<text x="117" y="405.0" font-size="12" fill="#191919" font-weight="600" text-anchor="start" font-family="'SF Mono', Menlo, Consolas, monospace" xml:space="preserve">deleted</text>
+<text x="358" y="405.0" font-size="11.5" fill="#191919" font-weight="400" text-anchor="start" font-family="'SF Mono', Menlo, Consolas, monospace" xml:space="preserve">bool</text>
+<text x="428" y="405.0" font-size="11.5" fill="#666666" font-weight="400" text-anchor="start" xml:space="preserve">Constant / Sparse</text>
+<line x1="100" y1="246.0" x2="100" y2="421.5" stroke="#b5b5af" stroke-width="1"/>
+<line x1="100" y1="421.5" x2="110" y2="421.5" stroke="#b5b5af" stroke-width="1"/>
+<rect x="112" y="412.5" width="54.400000000000006" height="17" rx="3" fill="#efe6fb" stroke="#8a4fd8" stroke-width="0.8"/>
+<text x="117" y="425.5" font-size="12" fill="#8a4fd8" font-weight="600" text-anchor="start" font-family="'SF Mono', Menlo, Consolas, monospace" xml:space="preserve">labels</text>
+<text x="358" y="425.5" font-size="11.5" fill="#191919" font-weight="400" text-anchor="start" font-family="'SF Mono', Menlo, Consolas, monospace" xml:space="preserve">Variant</text>
+<text x="428" y="425.5" font-size="11.5" fill="#666666" font-weight="400" text-anchor="start" xml:space="preserve">ParquetVariant, shredded per file (§8.2)</text>
+<line x1="122" y1="430.5" x2="122" y2="442.0" stroke="#b5b5af" stroke-width="1"/>
+<line x1="122" y1="442.0" x2="132" y2="442.0" stroke="#b5b5af" stroke-width="1"/>
+<rect x="134" y="433.0" width="69.2" height="17" rx="3" fill="#efe6fb" stroke="#8a4fd8" stroke-width="0.8"/>
+<text x="139" y="446.0" font-size="12" fill="#8a4fd8" font-weight="600" text-anchor="start" font-family="'SF Mono', Menlo, Consolas, monospace" xml:space="preserve">metadata</text>
+<text x="358" y="446.0" font-size="11.5" fill="#191919" font-weight="400" text-anchor="start" font-family="'SF Mono', Menlo, Consolas, monospace" xml:space="preserve">Binary</text>
+<text x="428" y="446.0" font-size="11.5" fill="#666666" font-weight="400" text-anchor="start" xml:space="preserve">shared sorted key dictionary → Constant</text>
+<line x1="122" y1="430.5" x2="122" y2="462.5" stroke="#b5b5af" stroke-width="1"/>
+<line x1="122" y1="462.5" x2="132" y2="462.5" stroke="#b5b5af" stroke-width="1"/>
+<rect x="134" y="453.5" width="91.4" height="17" rx="3" fill="#efe6fb" stroke="#8a4fd8" stroke-width="0.8"/>
+<text x="139" y="466.5" font-size="12" fill="#8a4fd8" font-weight="600" text-anchor="start" font-family="'SF Mono', Menlo, Consolas, monospace" xml:space="preserve">typed_value</text>
+<text x="358" y="466.5" font-size="11.5" fill="#191919" font-weight="400" text-anchor="start" font-family="'SF Mono', Menlo, Consolas, monospace" xml:space="preserve">Struct</text>
+<text x="428" y="466.5" font-size="11.5" fill="#666666" font-weight="400" text-anchor="start" xml:space="preserve">one field per promoted key (§8.3)</text>
+<line x1="144" y1="471.5" x2="144" y2="483.0" stroke="#b5b5af" stroke-width="1"/>
+<line x1="144" y1="483.0" x2="154" y2="483.0" stroke="#b5b5af" stroke-width="1"/>
+<rect x="156" y="474.0" width="32.2" height="17" rx="3" fill="#efe6fb" stroke="#8a4fd8" stroke-width="0.8"/>
+<text x="161" y="487.0" font-size="12" fill="#8a4fd8" font-weight="600" text-anchor="start" font-family="'SF Mono', Menlo, Consolas, monospace" xml:space="preserve">job</text>
+<text x="358" y="487.0" font-size="11.5" fill="#191919" font-weight="400" text-anchor="start" font-family="'SF Mono', Menlo, Consolas, monospace" xml:space="preserve">Struct</text>
+<text x="428" y="487.0" font-size="11.5" fill="#666666" font-weight="400" text-anchor="start" xml:space="preserve">typed_value: Utf8 Dict+FSST/Sparse · value: null</text>
+<line x1="144" y1="471.5" x2="144" y2="503.5" stroke="#b5b5af" stroke-width="1"/>
+<line x1="144" y1="503.5" x2="154" y2="503.5" stroke="#b5b5af" stroke-width="1"/>
+<rect x="156" y="494.5" width="84.0" height="17" rx="3" fill="#efe6fb" stroke="#8a4fd8" stroke-width="0.8"/>
+<text x="161" y="507.5" font-size="12" fill="#8a4fd8" font-weight="600" text-anchor="start" font-family="'SF Mono', Menlo, Consolas, monospace" xml:space="preserve">instance …</text>
+<text x="358" y="507.5" font-size="11.5" fill="#191919" font-weight="400" text-anchor="start" font-family="'SF Mono', Menlo, Consolas, monospace" xml:space="preserve">Struct</text>
+<text x="428" y="507.5" font-size="11.5" fill="#666666" font-weight="400" text-anchor="start" xml:space="preserve">same shape per promoted key</text>
+<line x1="122" y1="430.5" x2="122" y2="524.0" stroke="#b5b5af" stroke-width="1"/>
+<line x1="122" y1="524.0" x2="132" y2="524.0" stroke="#b5b5af" stroke-width="1"/>
+<rect x="134" y="515.0" width="47.0" height="17" rx="3" fill="#efe6fb" stroke="#8a4fd8" stroke-width="0.8"/>
+<text x="139" y="528.0" font-size="12" fill="#8a4fd8" font-weight="600" text-anchor="start" font-family="'SF Mono', Menlo, Consolas, monospace" xml:space="preserve">value</text>
+<text x="358" y="528.0" font-size="11.5" fill="#191919" font-weight="400" text-anchor="start" font-family="'SF Mono', Menlo, Consolas, monospace" xml:space="preserve">Binary</text>
+<text x="428" y="528.0" font-size="11.5" fill="#666666" font-weight="400" text-anchor="start" xml:space="preserve">residual object (other keys); zstd allowed</text>
+<line x1="100" y1="246.0" x2="100" y2="544.5" stroke="#b5b5af" stroke-width="1"/>
+<line x1="100" y1="544.5" x2="110" y2="544.5" stroke="#b5b5af" stroke-width="1"/>
+<rect x="112" y="535.5" width="54.400000000000006" height="17" rx="3" fill="#ecece8" stroke="#7a7a74" stroke-width="0.8"/>
+<text x="117" y="548.5" font-size="12" fill="#191919" font-weight="600" text-anchor="start" font-family="'SF Mono', Menlo, Consolas, monospace" xml:space="preserve">schema</text>
+<text x="358" y="548.5" font-size="11.5" fill="#191919" font-weight="400" text-anchor="start" font-family="'SF Mono', Menlo, Consolas, monospace" xml:space="preserve">u16</text>
+<text x="428" y="548.5" font-size="11.5" fill="#666666" font-weight="400" text-anchor="start" xml:space="preserve">Dict / run-end (downsample schema ID)</text>
+<line x1="100" y1="246.0" x2="100" y2="565.0" stroke="#b5b5af" stroke-width="1"/>
+<line x1="100" y1="565.0" x2="110" y2="565.0" stroke="#b5b5af" stroke-width="1"/>
+<rect x="112" y="556.0" width="54.400000000000006" height="17" rx="3" fill="#fcebdc" stroke="#d9701c" stroke-width="0.8"/>
+<text x="117" y="569.0" font-size="12" fill="#d9701c" font-weight="600" text-anchor="start" font-family="'SF Mono', Menlo, Consolas, monospace" xml:space="preserve">min_ts</text>
+<text x="358" y="569.0" font-size="11.5" fill="#191919" font-weight="400" text-anchor="start" font-family="'SF Mono', Menlo, Consolas, monospace" xml:space="preserve">i64</text>
+<text x="428" y="569.0" font-size="11.5" fill="#666666" font-weight="400" text-anchor="start" xml:space="preserve">FastLanes delta / FoR / bit-pack</text>
+<line x1="100" y1="246.0" x2="100" y2="585.5" stroke="#b5b5af" stroke-width="1"/>
+<line x1="100" y1="585.5" x2="110" y2="585.5" stroke="#b5b5af" stroke-width="1"/>
+<rect x="112" y="576.5" width="54.400000000000006" height="17" rx="3" fill="#fcebdc" stroke="#d9701c" stroke-width="0.8"/>
+<text x="117" y="589.5" font-size="12" fill="#d9701c" font-weight="600" text-anchor="start" font-family="'SF Mono', Menlo, Consolas, monospace" xml:space="preserve">max_ts</text>
+<text x="358" y="589.5" font-size="11.5" fill="#191919" font-weight="400" text-anchor="start" font-family="'SF Mono', Menlo, Consolas, monospace" xml:space="preserve">i64</text>
+<text x="428" y="589.5" font-size="11.5" fill="#666666" font-weight="400" text-anchor="start" xml:space="preserve">FastLanes delta / FoR / bit-pack</text>
+<line x1="100" y1="246.0" x2="100" y2="606.0" stroke="#b5b5af" stroke-width="1"/>
+<line x1="100" y1="606.0" x2="110" y2="606.0" stroke="#b5b5af" stroke-width="1"/>
+<rect x="112" y="597.0" width="61.800000000000004" height="17" rx="3" fill="#fcebdc" stroke="#d9701c" stroke-width="0.8"/>
+<text x="117" y="610.0" font-size="12" fill="#d9701c" font-weight="600" text-anchor="start" font-family="'SF Mono', Menlo, Consolas, monospace" xml:space="preserve">dpCount</text>
+<text x="358" y="610.0" font-size="11.5" fill="#191919" font-weight="400" text-anchor="start" font-family="'SF Mono', Menlo, Consolas, monospace" xml:space="preserve">u32</text>
+<text x="428" y="610.0" font-size="11.5" fill="#666666" font-weight="400" text-anchor="start" xml:space="preserve">RLE / Constant / bit-pack</text>
+<text x="50" y="640.5" font-size="11.5" fill="#d9701c" font-weight="700" text-anchor="start" xml:space="preserve">+ user-metadata segment  filodb.meta  (format version, key catalog, sparse sort-key index; §8.4)</text>
+<rect x="860" y="110" width="552" height="530" rx="8" fill="#ffffff" stroke="#d6d6d1" stroke-width="1"/>
+<rect x="874" y="123" width="22" height="22" rx="11" fill="#191919" stroke="none" stroke-width="1"/>
+<text x="885" y="139" font-size="12" fill="#ffffff" font-weight="700" text-anchor="middle" xml:space="preserve">2</text>
+<text x="904" y="139" font-size="15" fill="#191919" font-weight="700" text-anchor="start" xml:space="preserve">Where the pruning stats live</text>
+<rect x="876" y="160" width="520" height="104" rx="6" fill="#e3eefb" stroke="#257de0" stroke-width="1"/>
+<rect x="876" y="160" width="6" height="104" rx="3" fill="#257de0" stroke="none" stroke-width="1"/>
+<text x="894" y="182" font-size="13.5" fill="#257de0" font-weight="700" text-anchor="start" xml:space="preserve">A · Day manifest</text>
+<rect x="1340.5" y="169" width="45.5" height="19" rx="9" fill="#257de0" stroke="none" stroke-width="1"/>
+<text x="1363.25" y="182" font-size="11" fill="#ffffff" font-weight="700" text-anchor="middle" xml:space="preserve">0 GET</text>
+<text x="894" y="200" font-size="11.5" fill="#666666" font-weight="400" text-anchor="start" font-style="italic" xml:space="preserve">_manifest/day=D/g-…/manifest.pb.zst  (cached on every pod)</text>
+<text x="894" y="220" font-size="12" fill="#257de0" font-weight="700" text-anchor="start" xml:space="preserve">•</text>
+<text x="906" y="220" font-size="12" fill="#191919" font-weight="700" text-anchor="start" xml:space="preserve">FileEntry</text>
+<text x="971.4" y="220" font-size="12" fill="#191919" font-weight="400" text-anchor="start" xml:space="preserve">firstKey / lastKey = (ws, metric, ns, vShard), minTs / maxTs</text>
+<text x="894" y="237" font-size="12" fill="#257de0" font-weight="700" text-anchor="start" xml:space="preserve">•</text>
+<text x="906" y="237" font-size="12" fill="#191919" font-weight="700" text-anchor="start" xml:space="preserve">WsSection</text>
+<text x="971.4" y="237" font-size="12" fill="#191919" font-weight="400" text-anchor="start" xml:space="preserve">per-ws file range;  NsInfo: per (ws, ns) counts, target schema</text>
+<text x="906" y="254" font-size="12" fill="#666666" font-weight="400" text-anchor="start" xml:space="preserve">→ picks the workspace and files by key range, leaf vShards and time</text>
+<rect x="876" y="274" width="520" height="104" rx="6" fill="#fcebdc" stroke="#d9701c" stroke-width="1"/>
+<rect x="876" y="274" width="6" height="104" rx="3" fill="#d9701c" stroke="none" stroke-width="1"/>
+<text x="894" y="296" font-size="13.5" fill="#d9701c" font-weight="700" text-anchor="start" xml:space="preserve">B · filodb.meta (user metadata, in file tail)</text>
+<rect x="1340.5" y="283" width="45.5" height="19" rx="9" fill="#d9701c" stroke="none" stroke-width="1"/>
+<text x="1363.25" y="296" font-size="11" fill="#ffffff" font-weight="700" text-anchor="middle" xml:space="preserve">0 GET</text>
+<text x="894" y="314" font-size="11.5" fill="#666666" font-weight="400" text-anchor="start" font-style="italic" xml:space="preserve">copied into tails.bin with the rest of the tail</text>
+<text x="894" y="334" font-size="12" fill="#d9701c" font-weight="700" text-anchor="start" xml:space="preserve">•</text>
+<text x="906" y="334" font-size="12" fill="#191919" font-weight="700" text-anchor="start" xml:space="preserve">key catalog</text>
+<text x="984.6" y="334" font-size="12" fill="#191919" font-weight="400" text-anchor="start" xml:space="preserve">shredded keys: rows + NDV · residual keys: rows</text>
+<text x="894" y="351" font-size="12" fill="#d9701c" font-weight="700" text-anchor="start" xml:space="preserve">•</text>
+<text x="906" y="351" font-size="12" fill="#191919" font-weight="700" text-anchor="start" xml:space="preserve">sort-key index</text>
+<text x="1004.4" y="351" font-size="12" fill="#191919" font-weight="400" text-anchor="start" xml:space="preserve">per zone: first &amp; last (metric, ns, vShard)</text>
+<text x="906" y="368" font-size="12" fill="#666666" font-weight="400" text-anchor="start" xml:space="preserve">→ Equals on an absent key prunes the file; binary search picks zones</text>
+<rect x="876" y="388" width="520" height="104" rx="6" fill="#fcebdc" stroke="#d9701c" stroke-width="1"/>
+<rect x="876" y="388" width="6" height="104" rx="3" fill="#d9701c" stroke="none" stroke-width="1"/>
+<text x="894" y="410" font-size="13.5" fill="#d9701c" font-weight="700" text-anchor="start" xml:space="preserve">C · Zone maps (zoned layout)</text>
+<rect x="1340.5" y="397" width="45.5" height="19" rx="9" fill="#d9701c" stroke="none" stroke-width="1"/>
+<text x="1363.25" y="410" font-size="11" fill="#ffffff" font-weight="700" text-anchor="middle" xml:space="preserve">0 GET</text>
+<text x="894" y="428" font-size="11.5" fill="#666666" font-weight="400" text-anchor="start" font-style="italic" xml:space="preserve">stats segments written next to the footer → in the tail pack</text>
+<text x="894" y="448" font-size="12" fill="#d9701c" font-weight="700" text-anchor="start" xml:space="preserve">•</text>
+<text x="906" y="448" font-size="12" fill="#191919" font-weight="700" text-anchor="start" xml:space="preserve">per zone × column</text>
+<text x="1024.2" y="448" font-size="12" fill="#191919" font-weight="400" text-anchor="start" xml:space="preserve">min, max, null count, distinct count (dict)</text>
+<text x="894" y="465" font-size="12" fill="#d9701c" font-weight="700" text-anchor="start" xml:space="preserve">•</text>
+<text x="906" y="465" font-size="12" fill="#191919" font-weight="700" text-anchor="start" xml:space="preserve">used for</text>
+<text x="964.8" y="465" font-size="12" fill="#191919" font-weight="400" text-anchor="start" xml:space="preserve">min_ts/max_ts (time), typed_value.&lt;k&gt; (Equals/In),</text>
+<text x="906" y="482" font-size="12" fill="#666666" font-weight="400" text-anchor="start" xml:space="preserve">dpCount (per-zone G3 bound before the slice is read)</text>
+<rect x="876" y="502" width="520" height="122" rx="6" fill="#efe6fb" stroke="#8a4fd8" stroke-width="1"/>
+<rect x="876" y="502" width="6" height="122" rx="3" fill="#8a4fd8" stroke="none" stroke-width="1"/>
+<text x="894" y="524" font-size="13.5" fill="#8a4fd8" font-weight="700" text-anchor="start" xml:space="preserve">D · Per-row columns inside the slice</text>
+<rect x="1340.5" y="511" width="45.5" height="19" rx="9" fill="#8a4fd8" stroke="none" stroke-width="1"/>
+<text x="1363.25" y="524" font-size="11" fill="#ffffff" font-weight="700" text-anchor="middle" xml:space="preserve">1 GET</text>
+<text x="894" y="542" font-size="11.5" fill="#666666" font-weight="400" text-anchor="start" font-style="italic" xml:space="preserve">row-block segments, fetched as one byte range (often cache hits)</text>
+<text x="894" y="562" font-size="12" fill="#8a4fd8" font-weight="700" text-anchor="start" xml:space="preserve">•</text>
+<text x="906" y="562" font-size="12" fill="#191919" font-weight="700" text-anchor="start" xml:space="preserve">run ends</text>
+<text x="964.8" y="562" font-size="12" fill="#191919" font-weight="400" text-anchor="start" xml:space="preserve">of metric / ns / vShard → [rowFrom, rowTo)</text>
+<text x="894" y="579" font-size="12" fill="#8a4fd8" font-weight="700" text-anchor="start" xml:space="preserve">•</text>
+<text x="906" y="579" font-size="12" fill="#191919" font-weight="700" text-anchor="start" xml:space="preserve">typed_value dicts</text>
+<text x="1024.2" y="579" font-size="12" fill="#191919" font-weight="400" text-anchor="start" xml:space="preserve">→ label filters; residual parsed only if non-null</text>
+<text x="894" y="596" font-size="12" fill="#8a4fd8" font-weight="700" text-anchor="start" xml:space="preserve">•</text>
+<text x="906" y="596" font-size="12" fill="#191919" font-weight="700" text-anchor="start" xml:space="preserve">min_ts, max_ts, dpCount</text>
+<text x="1063.8" y="596" font-size="12" fill="#191919" font-weight="400" text-anchor="start" xml:space="preserve">→ exact time filter, exact G3</text>
+<text x="906" y="613" font-size="12" fill="#666666" font-weight="400" text-anchor="start" xml:space="preserve">   sample limit, all before any data-file byte is fetched</text>
+<rect x="28" y="668" width="1384" height="330" rx="8" fill="#ffffff" stroke="#d6d6d1" stroke-width="1"/>
+<rect x="42" y="681" width="22" height="22" rx="11" fill="#191919" stroke="none" stroke-width="1"/>
+<text x="53" y="697" font-size="12" fill="#ffffff" font-weight="700" text-anchor="middle" xml:space="preserve">3</text>
+<text x="72" y="697" font-size="15" fill="#191919" font-weight="700" text-anchor="start" xml:space="preserve">Physical byte order: block-major segments, then the tail</text>
+<rect x="50" y="788" width="156.66666666666666" height="46" rx="2" fill="#ecece8" stroke="#7a7a74" stroke-width="0.8"/>
+<text x="128.33333333333331" y="808.5" font-size="10.5" fill="#191919" font-weight="600" text-anchor="middle" xml:space="preserve">block 0</text>
+<text x="128.33333333333331" y="821.5" font-size="10.5" fill="#191919" font-weight="600" text-anchor="middle" xml:space="preserve">zone 0</text>
+<rect x="209.66666666666666" y="788" width="156.66666666666666" height="46" rx="2" fill="#e3eefb" stroke="#257de0" stroke-width="0.8"/>
+<text x="288.0" y="808.5" font-size="10.5" fill="#257de0" font-weight="600" text-anchor="middle" xml:space="preserve">block 1</text>
+<text x="288.0" y="821.5" font-size="10.5" fill="#257de0" font-weight="600" text-anchor="middle" xml:space="preserve">zone 1</text>
+<rect x="369.3333333333333" y="788" width="156.66666666666666" height="46" rx="2" fill="#e3eefb" stroke="#257de0" stroke-width="0.8"/>
+<text x="447.66666666666663" y="808.5" font-size="10.5" fill="#257de0" font-weight="600" text-anchor="middle" xml:space="preserve">block 2</text>
+<text x="447.66666666666663" y="821.5" font-size="10.5" fill="#257de0" font-weight="600" text-anchor="middle" xml:space="preserve">zone 2</text>
+<rect x="529.0" y="788" width="86.16666666666667" height="46" rx="2" fill="#f1f1ee" stroke="#b9b9b3" stroke-width="0.8"/>
+<text x="572.0833333333334" y="815.0" font-size="10.5" fill="#191919" font-weight="600" text-anchor="middle" xml:space="preserve">…</text>
+<rect x="618.1666666666666" y="788" width="156.66666666666666" height="46" rx="2" fill="#ecece8" stroke="#7a7a74" stroke-width="0.8"/>
+<text x="696.5" y="808.5" font-size="10.5" fill="#191919" font-weight="600" text-anchor="middle" xml:space="preserve">block k</text>
+<text x="696.5" y="821.5" font-size="10.5" fill="#191919" font-weight="600" text-anchor="middle" xml:space="preserve">zone k</text>
+<rect x="777.8333333333333" y="788" width="141.0" height="46" rx="2" fill="#fcebdc" stroke="#d9701c" stroke-width="0.8"/>
+<text x="848.3333333333333" y="808.5" font-size="10.5" fill="#d9701c" font-weight="600" text-anchor="middle" xml:space="preserve">zone-map</text>
+<text x="848.3333333333333" y="821.5" font-size="10.5" fill="#d9701c" font-weight="600" text-anchor="middle" xml:space="preserve">segments</text>
+<rect x="921.8333333333333" y="788" width="133.16666666666666" height="46" rx="2" fill="#fcebdc" stroke="#d9701c" stroke-width="0.8"/>
+<text x="988.4166666666666" y="815.0" font-size="10.5" fill="#d9701c" font-weight="600" text-anchor="middle" xml:space="preserve">filodb.meta</text>
+<rect x="1058.0" y="788" width="258.5" height="46" rx="2" fill="#e4e4df" stroke="#3d3d3a" stroke-width="0.8"/>
+<text x="1187.25" y="808.5" font-size="10.5" fill="#3d3d3a" font-weight="600" text-anchor="middle" xml:space="preserve">footer: dtype ·</text>
+<text x="1187.25" y="821.5" font-size="10.5" fill="#3d3d3a" font-weight="600" text-anchor="middle" xml:space="preserve">layout tree · segment map</text>
+<rect x="1319.5" y="788" width="70.5" height="46" rx="2" fill="#e4e4df" stroke="#3d3d3a" stroke-width="0.8"/>
+<text x="1354.75" y="808.5" font-size="10.5" fill="#3d3d3a" font-weight="600" text-anchor="middle" xml:space="preserve">post-</text>
+<text x="1354.75" y="821.5" font-size="10.5" fill="#3d3d3a" font-weight="600" text-anchor="middle" xml:space="preserve">script</text>
+<text x="50" y="776" font-size="11" fill="#666666" font-weight="400" text-anchor="start" xml:space="preserve">byte 0</text>
+<text x="1390" y="848" font-size="11" fill="#666666" font-weight="400" text-anchor="end" xml:space="preserve">EOF</text>
+<path d="M209.66666666666666,782 q0,-10 10,-10 H357.8333333333333 q10,0 10,-10 q0,10 10,10 H516.0 q10,0 10,10" stroke="#257de0" stroke-width="1.4" fill="none"/>
+<text x="367.8333333333333" y="740" font-size="12" fill="#257de0" font-weight="700" text-anchor="middle" xml:space="preserve">leaf slice: contiguous rows → one byte range</text>
+<text x="367.8333333333333" y="754" font-size="11" fill="#666666" font-weight="400" text-anchor="middle" xml:space="preserve">1 GET per series file per leaf (Rule 2)</text>
+<path d="M777.8333333333333,782 q0,-10 10,-10 H1073.9166666666665 q10,0 10,-10 q0,10 10,10 H1380.0 q10,0 10,10" stroke="#d9701c" stroke-width="1.4" fill="none"/>
+<text x="1083.9166666666665" y="740" font-size="12" fill="#d9701c" font-weight="700" text-anchor="middle" xml:space="preserve">series tail → packed into tails.bin</text>
+<text x="1083.9166666666665" y="754" font-size="11" fill="#666666" font-weight="400" text-anchor="middle" xml:space="preserve">cached on every pod; no GET to locate a slice</text>
+<path d="M209.66666666666666,834 L50,892" stroke="#257de0" stroke-width="1" fill="none"/>
+<path d="M366.3333333333333,834 L1390,892" stroke="#257de0" stroke-width="1" fill="none"/>
+<text x="720.0" y="882" font-size="11.5" fill="#257de0" font-weight="700" text-anchor="middle" xml:space="preserve">inside one row block: every column's segments for these rows, back to back</text>
+<rect x="50" y="896" width="47.05357142857143" height="40" rx="2" fill="#e3eefb" stroke="#257de0" stroke-width="0.8"/>
+<text x="73.52678571428572" y="920.0" font-size="10.5" fill="#257de0" font-weight="600" text-anchor="middle" xml:space="preserve">ws</text>
+<rect x="98.55357142857143" y="896" width="84.69642857142857" height="40" rx="2" fill="#e3eefb" stroke="#257de0" stroke-width="0.8"/>
+<text x="140.90178571428572" y="920.0" font-size="10.5" fill="#257de0" font-weight="600" text-anchor="middle" xml:space="preserve">metric</text>
+<rect x="184.75" y="896" width="65.87499999999999" height="40" rx="2" fill="#e3eefb" stroke="#257de0" stroke-width="0.8"/>
+<text x="217.6875" y="920.0" font-size="10.5" fill="#257de0" font-weight="600" text-anchor="middle" xml:space="preserve">ns</text>
+<rect x="252.125" y="896" width="84.69642857142857" height="40" rx="2" fill="#e3eefb" stroke="#257de0" stroke-width="0.8"/>
+<text x="294.4732142857143" y="920.0" font-size="10.5" fill="#257de0" font-weight="600" text-anchor="middle" xml:space="preserve">vShard</text>
+<rect x="338.32142857142856" y="896" width="84.69642857142857" height="40" rx="2" fill="#ecece8" stroke="#7a7a74" stroke-width="0.8"/>
+<text x="380.66964285714283" y="913.5" font-size="10.5" fill="#191919" font-weight="600" text-anchor="middle" xml:space="preserve">coloc</text>
+<text x="380.66964285714283" y="926.5" font-size="10.5" fill="#191919" font-weight="600" text-anchor="middle" xml:space="preserve">_hash</text>
+<rect x="424.5178571428571" y="896" width="47.05357142857143" height="40" rx="2" fill="#ecece8" stroke="#7a7a74" stroke-width="0.8"/>
+<text x="448.04464285714283" y="920.0" font-size="10.5" fill="#191919" font-weight="600" text-anchor="middle" xml:space="preserve">row</text>
+<rect x="473.07142857142856" y="896" width="84.69642857142857" height="40" rx="2" fill="#ecece8" stroke="#7a7a74" stroke-width="0.8"/>
+<text x="515.4196428571429" y="913.5" font-size="10.5" fill="#191919" font-weight="600" text-anchor="middle" xml:space="preserve">series</text>
+<text x="515.4196428571429" y="926.5" font-size="10.5" fill="#191919" font-weight="600" text-anchor="middle" xml:space="preserve">_hash</text>
+<rect x="559.2678571428571" y="896" width="75.28571428571429" height="40" rx="2" fill="#ecece8" stroke="#7a7a74" stroke-width="0.8"/>
+<text x="596.9107142857142" y="920.0" font-size="10.5" fill="#191919" font-weight="600" text-anchor="middle" xml:space="preserve">deleted</text>
+<rect x="636.0535714285714" y="896" width="94.10714285714286" height="40" rx="2" fill="#efe6fb" stroke="#8a4fd8" stroke-width="0.8"/>
+<text x="683.1071428571429" y="913.5" font-size="10.5" fill="#8a4fd8" font-weight="600" text-anchor="middle" xml:space="preserve">labels</text>
+<text x="683.1071428571429" y="926.5" font-size="10.5" fill="#8a4fd8" font-weight="600" text-anchor="middle" xml:space="preserve">.metadata</text>
+<rect x="731.6607142857143" y="896" width="117.63392857142857" height="40" rx="2" fill="#efe6fb" stroke="#8a4fd8" stroke-width="0.8"/>
+<text x="790.4776785714287" y="913.5" font-size="10.5" fill="#8a4fd8" font-weight="600" text-anchor="middle" xml:space="preserve">typed_value</text>
+<text x="790.4776785714287" y="926.5" font-size="10.5" fill="#8a4fd8" font-weight="600" text-anchor="middle" xml:space="preserve">.job</text>
+<rect x="850.7946428571429" y="896" width="131.74999999999997" height="40" rx="2" fill="#efe6fb" stroke="#8a4fd8" stroke-width="0.8"/>
+<text x="916.6696428571429" y="913.5" font-size="10.5" fill="#8a4fd8" font-weight="600" text-anchor="middle" xml:space="preserve">typed_value</text>
+<text x="916.6696428571429" y="926.5" font-size="10.5" fill="#8a4fd8" font-weight="600" text-anchor="middle" xml:space="preserve">.instance …</text>
+<rect x="984.0446428571429" y="896" width="94.10714285714286" height="40" rx="2" fill="#efe6fb" stroke="#8a4fd8" stroke-width="0.8"/>
+<text x="1031.0982142857142" y="913.5" font-size="10.5" fill="#8a4fd8" font-weight="600" text-anchor="middle" xml:space="preserve">labels</text>
+<text x="1031.0982142857142" y="926.5" font-size="10.5" fill="#8a4fd8" font-weight="600" text-anchor="middle" xml:space="preserve">.value</text>
+<rect x="1079.6517857142858" y="896" width="75.28571428571429" height="40" rx="2" fill="#ecece8" stroke="#7a7a74" stroke-width="0.8"/>
+<text x="1117.294642857143" y="920.0" font-size="10.5" fill="#191919" font-weight="600" text-anchor="middle" xml:space="preserve">schema</text>
+<rect x="1156.4375" y="896" width="75.28571428571429" height="40" rx="2" fill="#fcebdc" stroke="#d9701c" stroke-width="0.8"/>
+<text x="1194.080357142857" y="920.0" font-size="10.5" fill="#d9701c" font-weight="600" text-anchor="middle" xml:space="preserve">min_ts</text>
+<rect x="1233.2232142857142" y="896" width="75.28571428571429" height="40" rx="2" fill="#fcebdc" stroke="#d9701c" stroke-width="0.8"/>
+<text x="1270.8660714285713" y="920.0" font-size="10.5" fill="#d9701c" font-weight="600" text-anchor="middle" xml:space="preserve">max_ts</text>
+<rect x="1310.0089285714284" y="896" width="79.99107142857143" height="40" rx="2" fill="#fcebdc" stroke="#d9701c" stroke-width="0.8"/>
+<text x="1350.0044642857142" y="920.0" font-size="10.5" fill="#d9701c" font-weight="600" text-anchor="middle" xml:space="preserve">dpCount</text>
+<text x="50" y="958" font-size="11.5" fill="#666666" font-weight="400" text-anchor="start" xml:space="preserve">Each column may be several segments (dictionary values + codes, run ends + values, validity). Default columnar order would scatter a slice into 10+ byte ranges; block-major keeps it one.</text>
+<text x="50" y="975" font-size="11.5" fill="#666666" font-weight="400" text-anchor="start" xml:space="preserve">Feasibility: custom Vortex LayoutStrategy + segment sink (spike V-S2). Exact zone-map contents, key-index encoding and membership filters are open (V-O19); no bloom filters yet (V-O5).</text>
+<rect x="28" y="1020" width="1384" height="205" rx="8" fill="#ffffff" stroke="#d6d6d1" stroke-width="1"/>
+<rect x="42" y="1033" width="22" height="22" rx="11" fill="#191919" stroke="none" stroke-width="1"/>
+<text x="53" y="1049" font-size="12" fill="#ffffff" font-weight="700" text-anchor="middle" xml:space="preserve">4</text>
+<text x="72" y="1049" font-size="15" fill="#191919" font-weight="700" text-anchor="start" xml:space="preserve">Which stats each lookup step uses (§14.4)</text>
+<rect x="50.0" y="1072" width="253.6" height="122" rx="6" fill="#e3eefb" stroke="#257de0" stroke-width="1"/>
+<text x="64.0" y="1096" font-size="13.5" fill="#257de0" font-weight="700" text-anchor="start" xml:space="preserve">1 · workspace</text>
+<text x="64.0" y="1120" font-size="12" fill="#191919" font-weight="400" text-anchor="start" xml:space="preserve">manifest WsSection</text>
+<rect x="64.0" y="1160" width="54" height="20" rx="10" fill="#257de0" stroke="none" stroke-width="1"/>
+<text x="91.0" y="1174" font-size="11" fill="#ffffff" font-weight="700" text-anchor="middle" xml:space="preserve">0 GET</text>
+<line x1="305.6" y1="1133" x2="319.6" y2="1133" stroke="#666666" stroke-width="1.4" marker-end="url(#arr)"/>
+<rect x="321.6" y="1072" width="253.6" height="122" rx="6" fill="#e3eefb" stroke="#257de0" stroke-width="1"/>
+<text x="335.6" y="1096" font-size="13.5" fill="#257de0" font-weight="700" text-anchor="start" xml:space="preserve">2 · files</text>
+<text x="335.6" y="1120" font-size="12" fill="#191919" font-weight="400" text-anchor="start" xml:space="preserve">FileEntry key ranges</text>
+<text x="335.6" y="1137" font-size="12" fill="#191919" font-weight="400" text-anchor="start" xml:space="preserve">+ leaf vShards + time</text>
+<rect x="335.6" y="1160" width="54" height="20" rx="10" fill="#257de0" stroke="none" stroke-width="1"/>
+<text x="362.6" y="1174" font-size="11" fill="#ffffff" font-weight="700" text-anchor="middle" xml:space="preserve">0 GET</text>
+<line x1="577.2" y1="1133" x2="591.2" y2="1133" stroke="#666666" stroke-width="1.4" marker-end="url(#arr)"/>
+<rect x="593.2" y="1072" width="253.6" height="122" rx="6" fill="#fcebdc" stroke="#d9701c" stroke-width="1"/>
+<text x="607.2" y="1096" font-size="13.5" fill="#d9701c" font-weight="700" text-anchor="start" xml:space="preserve">3 · file prune</text>
+<text x="607.2" y="1120" font-size="12" fill="#191919" font-weight="400" text-anchor="start" xml:space="preserve">filodb.meta key catalog</text>
+<text x="607.2" y="1137" font-size="12" fill="#191919" font-weight="400" text-anchor="start" xml:space="preserve">(absent key ⇒ skip file)</text>
+<rect x="607.2" y="1160" width="54" height="20" rx="10" fill="#d9701c" stroke="none" stroke-width="1"/>
+<text x="634.2" y="1174" font-size="11" fill="#ffffff" font-weight="700" text-anchor="middle" xml:space="preserve">0 GET</text>
+<line x1="848.8000000000001" y1="1133" x2="862.8000000000001" y2="1133" stroke="#666666" stroke-width="1.4" marker-end="url(#arr)"/>
+<rect x="864.8000000000001" y="1072" width="253.6" height="122" rx="6" fill="#fcebdc" stroke="#d9701c" stroke-width="1"/>
+<text x="878.8000000000001" y="1096" font-size="13.5" fill="#d9701c" font-weight="700" text-anchor="start" xml:space="preserve">4 · zones</text>
+<text x="878.8000000000001" y="1120" font-size="12" fill="#191919" font-weight="400" text-anchor="start" xml:space="preserve">sort-key index, then zone</text>
+<text x="878.8000000000001" y="1137" font-size="12" fill="#191919" font-weight="400" text-anchor="start" xml:space="preserve">maps (ts, typed_value, dpCount)</text>
+<rect x="878.8000000000001" y="1160" width="54" height="20" rx="10" fill="#d9701c" stroke="none" stroke-width="1"/>
+<text x="905.8000000000001" y="1174" font-size="11" fill="#ffffff" font-weight="700" text-anchor="middle" xml:space="preserve">0 GET</text>
+<line x1="1120.4" y1="1133" x2="1134.4" y2="1133" stroke="#666666" stroke-width="1.4" marker-end="url(#arr)"/>
+<rect x="1136.4" y="1072" width="253.6" height="122" rx="6" fill="#efe6fb" stroke="#8a4fd8" stroke-width="1"/>
+<text x="1150.4" y="1096" font-size="13.5" fill="#8a4fd8" font-weight="700" text-anchor="start" xml:space="preserve">5 · slice + filters</text>
+<text x="1150.4" y="1120" font-size="12" fill="#191919" font-weight="400" text-anchor="start" xml:space="preserve">run ends → [rowFrom, rowTo);</text>
+<text x="1150.4" y="1137" font-size="12" fill="#191919" font-weight="400" text-anchor="start" xml:space="preserve">dict filters; min/max_ts; dpCount</text>
+<rect x="1150.4" y="1160" width="54" height="20" rx="10" fill="#8a4fd8" stroke="none" stroke-width="1"/>
+<text x="1177.4" y="1174" font-size="11" fill="#ffffff" font-weight="700" text-anchor="middle" xml:space="preserve">1 GET</text>
+<text x="50" y="1214" font-size="11.5" fill="#666666" font-weight="400" text-anchor="start" xml:space="preserve">Steps 1–4 use only cached metadata (manifest + tail pack). The data file is never opened until the series slice has passed the G-limits (§15).</text>
+</svg>

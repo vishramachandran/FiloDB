@@ -1,0 +1,288 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1440" height="1290" viewBox="0 0 1440 1290" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" role="img" aria-label="Data file layout: Vortex layout tree, row blocks cut at vShard groups, block directory and lazy footer">
+<rect width="1440" height="1290" fill="#f6f6f4"/>
+<defs><marker id="arr" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#666666"/></marker></defs>
+<text x="28" y="42" font-size="22" fill="#191919" font-weight="700" text-anchor="start" xml:space="preserve">Data file  ·  &lt;file&gt;.&lt;res&gt;.data.vortex</text>
+<text x="28" y="66" font-size="13.5" fill="#666666" font-weight="400" text-anchor="start" xml:space="preserve">Row i = row i of the series file (same row count and pair ID). Only row numbers, timestamps and values; about 99% of a pair's bytes; never rewritten by compliance (§6, §9).</text>
+<rect x="28" y="82" width="12" height="12" rx="2" fill="#ecece8" stroke="#7a7a74" stroke-width="1"/>
+<text x="46" y="92" font-size="11.5" fill="#666666" font-weight="400" text-anchor="start" xml:space="preserve">row / join key</text>
+<rect x="147.60000000000002" y="82" width="12" height="12" rx="2" fill="#dff3ec" stroke="#1f9a74" stroke-width="1"/>
+<text x="165.60000000000002" y="92" font-size="11.5" fill="#666666" font-weight="400" text-anchor="start" xml:space="preserve">timestamps &amp; values</text>
+<rect x="299.20000000000005" y="82" width="12" height="12" rx="2" fill="#f1f1ee" stroke="#b9b9b3" stroke-width="1"/>
+<text x="317.20000000000005" y="92" font-size="11.5" fill="#666666" font-weight="400" text-anchor="start" xml:space="preserve">null struct of another schema</text>
+<rect x="514.8000000000001" y="82" width="12" height="12" rx="2" fill="#fcebdc" stroke="#d9701c" stroke-width="1"/>
+<text x="532.8000000000001" y="92" font-size="11.5" fill="#666666" font-weight="400" text-anchor="start" xml:space="preserve">pruning / locating metadata</text>
+<rect x="717.6000000000001" y="82" width="12" height="12" rx="2" fill="#e4e4df" stroke="#3d3d3a" stroke-width="1"/>
+<text x="735.6000000000001" y="92" font-size="11.5" fill="#666666" font-weight="400" text-anchor="start" xml:space="preserve">layout &amp; footer metadata</text>
+<rect x="28" y="110" width="800" height="470" rx="8" fill="#ffffff" stroke="#d6d6d1" stroke-width="1"/>
+<rect x="42" y="123" width="22" height="22" rx="11" fill="#191919" stroke="none" stroke-width="1"/>
+<text x="53" y="139" font-size="12" fill="#ffffff" font-weight="700" text-anchor="middle" xml:space="preserve">1</text>
+<text x="72" y="139" font-size="15" fill="#191919" font-weight="700" text-anchor="start" xml:space="preserve">Logical layout tree (no zoned layout → no zone maps)</text>
+<text x="50" y="172" font-size="11" fill="#666666" font-weight="700" text-anchor="start" xml:space="preserve">layout / column</text>
+<text x="358" y="172" font-size="11" fill="#666666" font-weight="700" text-anchor="start" xml:space="preserve">type</text>
+<text x="448" y="172" font-size="11" fill="#666666" font-weight="700" text-anchor="start" xml:space="preserve">expected encoding</text>
+<line x1="46" y1="179" x2="810" y2="179" stroke="#d6d6d1" stroke-width="1"/>
+<text x="50" y="200" font-size="12" fill="#191919" font-weight="700" text-anchor="start" font-family="'SF Mono', Menlo, Consolas, monospace" xml:space="preserve">chunked</text>
+<text x="358" y="200" font-size="11.5" fill="#666666" font-weight="400" text-anchor="start" font-style="italic" xml:space="preserve">one chunk = one row block · cut only at vShard-group edges · 32k–128k samples</text>
+<line x1="56" y1="205" x2="56" y2="217" stroke="#b5b5af" stroke-width="1"/>
+<line x1="56" y1="217" x2="66" y2="217" stroke="#b5b5af" stroke-width="1"/>
+<text x="72" y="221" font-size="12" fill="#191919" font-weight="700" text-anchor="start" font-family="'SF Mono', Menlo, Consolas, monospace" xml:space="preserve">struct</text>
+<text x="358" y="221" font-size="11.5" fill="#666666" font-weight="400" text-anchor="start" font-style="italic" xml:space="preserve">one child per column; each compressed per row block</text>
+<line x1="78" y1="226" x2="78" y2="238" stroke="#b5b5af" stroke-width="1"/>
+<line x1="78" y1="238" x2="88" y2="238" stroke="#b5b5af" stroke-width="1"/>
+<rect x="90" y="229" width="32.2" height="17" rx="3" fill="#ecece8" stroke="#7a7a74" stroke-width="0.8"/>
+<text x="95" y="242" font-size="12" fill="#191919" font-weight="600" text-anchor="start" font-family="'SF Mono', Menlo, Consolas, monospace" xml:space="preserve">row</text>
+<text x="358" y="242" font-size="11.5" fill="#191919" font-weight="400" text-anchor="start" font-family="'SF Mono', Menlo, Consolas, monospace" xml:space="preserve">u32</text>
+<text x="448" y="242" font-size="11.5" fill="#666666" font-weight="400" text-anchor="start" xml:space="preserve">Sequence; equals the series file's row</text>
+<line x1="78" y1="226" x2="78" y2="259" stroke="#b5b5af" stroke-width="1"/>
+<line x1="78" y1="259" x2="88" y2="259" stroke="#b5b5af" stroke-width="1"/>
+<rect x="90" y="250" width="39.6" height="17" rx="3" fill="#ecece8" stroke="#7a7a74" stroke-width="0.8"/>
+<text x="95" y="263" font-size="12" fill="#191919" font-weight="600" text-anchor="start" font-family="'SF Mono', Menlo, Consolas, monospace" xml:space="preserve">data</text>
+<text x="358" y="263" font-size="11.5" fill="#191919" font-weight="400" text-anchor="start" font-family="'SF Mono', Menlo, Consolas, monospace" xml:space="preserve">Struct</text>
+<text x="448" y="263" font-size="11.5" fill="#666666" font-weight="400" text-anchor="start" xml:space="preserve">the pair's span [spanStartMs, spanEndMs)</text>
+<line x1="100" y1="268" x2="100" y2="280" stroke="#b5b5af" stroke-width="1"/>
+<line x1="100" y1="280" x2="110" y2="280" stroke="#b5b5af" stroke-width="1"/>
+<rect x="112" y="271" width="24.8" height="17" rx="3" fill="#dff3ec" stroke="#1f9a74" stroke-width="0.8"/>
+<text x="117" y="284" font-size="12" fill="#1f9a74" font-weight="600" text-anchor="start" font-family="'SF Mono', Menlo, Consolas, monospace" xml:space="preserve">ts</text>
+<text x="358" y="284" font-size="11.5" fill="#191919" font-weight="400" text-anchor="start" font-family="'SF Mono', Menlo, Consolas, monospace" xml:space="preserve">List&lt;i64&gt;</text>
+<text x="448" y="284" font-size="11.5" fill="#666666" font-weight="400" text-anchor="start" xml:space="preserve">offsets: FastLanes delta → FoR → bit-pack</text>
+<text x="448" y="305" font-size="11.5" fill="#666666" font-weight="400" text-anchor="start" xml:space="preserve">elements: Sequence / piecewise; delta → FoR → bit-pack; Pco</text>
+<line x1="100" y1="268" x2="100" y2="322" stroke="#b5b5af" stroke-width="1"/>
+<line x1="100" y1="322" x2="110" y2="322" stroke="#b5b5af" stroke-width="1"/>
+<rect x="112" y="313" width="69.2" height="17" rx="3" fill="#dff3ec" stroke="#1f9a74" stroke-width="0.8"/>
+<text x="117" y="326" font-size="12" fill="#1f9a74" font-weight="600" text-anchor="start" font-family="'SF Mono', Menlo, Consolas, monospace" xml:space="preserve">ds-gauge</text>
+<text x="358" y="326" font-size="11.5" fill="#191919" font-weight="400" text-anchor="start" font-family="'SF Mono', Menlo, Consolas, monospace" xml:space="preserve">Struct?</text>
+<text x="448" y="326" font-size="11.5" fill="#666666" font-weight="400" text-anchor="start" xml:space="preserve">nullable; validity → run-end / Constant</text>
+<line x1="122" y1="331" x2="122" y2="343" stroke="#b5b5af" stroke-width="1"/>
+<line x1="122" y1="343" x2="132" y2="343" stroke="#b5b5af" stroke-width="1"/>
+<rect x="134" y="334" width="143.20000000000002" height="17" rx="3" fill="#dff3ec" stroke="#1f9a74" stroke-width="0.8"/>
+<text x="139" y="347" font-size="12" fill="#1f9a74" font-weight="600" text-anchor="start" font-family="'SF Mono', Menlo, Consolas, monospace" xml:space="preserve">min, max, sum, avg</text>
+<text x="358" y="347" font-size="11.5" fill="#191919" font-weight="400" text-anchor="start" font-family="'SF Mono', Menlo, Consolas, monospace" xml:space="preserve">List&lt;f64&gt;</text>
+<text x="448" y="347" font-size="11.5" fill="#666666" font-weight="400" text-anchor="start" xml:space="preserve">ALP → FoR / bit-pack / RLE</text>
+<line x1="122" y1="331" x2="122" y2="364" stroke="#b5b5af" stroke-width="1"/>
+<line x1="122" y1="364" x2="132" y2="364" stroke="#b5b5af" stroke-width="1"/>
+<rect x="134" y="355" width="47.0" height="17" rx="3" fill="#dff3ec" stroke="#1f9a74" stroke-width="0.8"/>
+<text x="139" y="368" font-size="12" fill="#1f9a74" font-weight="600" text-anchor="start" font-family="'SF Mono', Menlo, Consolas, monospace" xml:space="preserve">count</text>
+<text x="358" y="368" font-size="11.5" fill="#191919" font-weight="400" text-anchor="start" font-family="'SF Mono', Menlo, Consolas, monospace" xml:space="preserve">List&lt;f64&gt;</text>
+<text x="448" y="368" font-size="11.5" fill="#666666" font-weight="400" text-anchor="start" xml:space="preserve">ALP (exp 0) → RLE / Constant</text>
+<line x1="100" y1="268" x2="100" y2="385" stroke="#b5b5af" stroke-width="1"/>
+<line x1="100" y1="385" x2="110" y2="385" stroke="#b5b5af" stroke-width="1"/>
+<rect x="112" y="376" width="98.80000000000001" height="17" rx="3" fill="#dff3ec" stroke="#1f9a74" stroke-width="0.8"/>
+<text x="117" y="389" font-size="12" fill="#1f9a74" font-weight="600" text-anchor="start" font-family="'SF Mono', Menlo, Consolas, monospace" xml:space="preserve">prom-counter</text>
+<text x="358" y="389" font-size="11.5" fill="#191919" font-weight="400" text-anchor="start" font-family="'SF Mono', Menlo, Consolas, monospace" xml:space="preserve">Struct?</text>
+<text x="448" y="389" font-size="11.5" fill="#666666" font-weight="400" text-anchor="start" xml:space="preserve">nullable; null on every gauge row (≈ 0 B)</text>
+<line x1="122" y1="394" x2="122" y2="406" stroke="#b5b5af" stroke-width="1"/>
+<line x1="122" y1="406" x2="132" y2="406" stroke="#b5b5af" stroke-width="1"/>
+<rect x="134" y="397" width="39.6" height="17" rx="3" fill="#dff3ec" stroke="#1f9a74" stroke-width="0.8"/>
+<text x="139" y="410" font-size="12" fill="#1f9a74" font-weight="600" text-anchor="start" font-family="'SF Mono', Menlo, Consolas, monospace" xml:space="preserve">last</text>
+<text x="358" y="410" font-size="11.5" fill="#191919" font-weight="400" text-anchor="start" font-family="'SF Mono', Menlo, Consolas, monospace" xml:space="preserve">List&lt;f64&gt;</text>
+<text x="448" y="410" font-size="11.5" fill="#666666" font-weight="400" text-anchor="start" xml:space="preserve">ALP → delta → bit-pack</text>
+<line x1="100" y1="268" x2="100" y2="427" stroke="#b5b5af" stroke-width="1"/>
+<line x1="100" y1="427" x2="110" y2="427" stroke="#b5b5af" stroke-width="1"/>
+<rect x="112" y="418" width="113.60000000000001" height="17" rx="3" fill="#f1f1ee" stroke="#b9b9b3" stroke-width="0.8"/>
+<text x="117" y="431" font-size="12" fill="#191919" font-weight="600" text-anchor="start" font-family="'SF Mono', Menlo, Consolas, monospace" xml:space="preserve">&lt;other schema&gt;</text>
+<text x="358" y="431" font-size="11.5" fill="#191919" font-weight="400" text-anchor="start" font-family="'SF Mono', Menlo, Consolas, monospace" xml:space="preserve">Struct?</text>
+<text x="448" y="431" font-size="11.5" fill="#666666" font-weight="400" text-anchor="start" xml:space="preserve">only schemas present in the file</text>
+<line x1="100" y1="268" x2="100" y2="448" stroke="#b5b5af" stroke-width="1"/>
+<line x1="100" y1="448" x2="110" y2="448" stroke="#b5b5af" stroke-width="1"/>
+<rect x="112" y="439" width="143.20000000000002" height="17" rx="3" fill="#f1f1ee" stroke="#b9b9b3" stroke-width="0.8"/>
+<text x="117" y="452" font-size="12" fill="#191919" font-weight="600" text-anchor="start" font-family="'SF Mono', Menlo, Consolas, monospace" xml:space="preserve">&lt;histogram schema&gt;</text>
+<text x="358" y="452" font-size="11.5" fill="#191919" font-weight="400" text-anchor="start" font-family="'SF Mono', Menlo, Consolas, monospace" xml:space="preserve">Struct?</text>
+<text x="448" y="452" font-size="11.5" fill="#666666" font-weight="400" text-anchor="start" xml:space="preserve">iteration 2: List&lt;filodb.histogram&gt;</text>
+<text x="50" y="487" font-size="12.5" fill="#191919" font-weight="700" text-anchor="start" xml:space="preserve">How a List&lt;…&gt; column is stored (per row block)</text>
+<text x="50" y="509" font-size="11.5" fill="#666666" font-weight="700" text-anchor="start" font-family="'SF Mono', Menlo, Consolas, monospace" xml:space="preserve">offsets</text>
+<rect x="128" y="496" width="54" height="20" rx="2" fill="#ecece8" stroke="#7a7a74" stroke-width="0.8"/>
+<text x="155" y="510" font-size="11" fill="#191919" font-weight="600" text-anchor="middle" font-family="'SF Mono', Menlo, Consolas, monospace" xml:space="preserve">0</text>
+<rect x="186" y="496" width="54" height="20" rx="2" fill="#ecece8" stroke="#7a7a74" stroke-width="0.8"/>
+<text x="213" y="510" font-size="11" fill="#191919" font-weight="600" text-anchor="middle" font-family="'SF Mono', Menlo, Consolas, monospace" xml:space="preserve">1440</text>
+<rect x="244" y="496" width="54" height="20" rx="2" fill="#ecece8" stroke="#7a7a74" stroke-width="0.8"/>
+<text x="271" y="510" font-size="11" fill="#191919" font-weight="600" text-anchor="middle" font-family="'SF Mono', Menlo, Consolas, monospace" xml:space="preserve">2880</text>
+<rect x="302" y="496" width="54" height="20" rx="2" fill="#ecece8" stroke="#7a7a74" stroke-width="0.8"/>
+<text x="329" y="510" font-size="11" fill="#191919" font-weight="600" text-anchor="middle" font-family="'SF Mono', Menlo, Consolas, monospace" xml:space="preserve">4320</text>
+<rect x="360" y="496" width="54" height="20" rx="2" fill="#ecece8" stroke="#7a7a74" stroke-width="0.8"/>
+<text x="387" y="510" font-size="11" fill="#191919" font-weight="600" text-anchor="middle" font-family="'SF Mono', Menlo, Consolas, monospace" xml:space="preserve">…</text>
+<text x="50" y="539" font-size="11.5" fill="#666666" font-weight="700" text-anchor="start" font-family="'SF Mono', Menlo, Consolas, monospace" xml:space="preserve">elements</text>
+<rect x="128" y="526" width="150" height="20" rx="2" fill="#dff3ec" stroke="#1f9a74" stroke-width="0.8"/>
+<text x="203.0" y="540" font-size="11" fill="#1f9a74" font-weight="600" text-anchor="middle" xml:space="preserve">series r values</text>
+<rect x="281" y="526" width="150" height="20" rx="2" fill="#dff3ec" stroke="#1f9a74" stroke-width="0.8"/>
+<text x="356.0" y="540" font-size="11" fill="#1f9a74" font-weight="600" text-anchor="middle" xml:space="preserve">series r+1 values</text>
+<rect x="434" y="526" width="150" height="20" rx="2" fill="#dff3ec" stroke="#1f9a74" stroke-width="0.8"/>
+<text x="509.0" y="540" font-size="11" fill="#1f9a74" font-weight="600" text-anchor="middle" xml:space="preserve">series r+2 values</text>
+<rect x="587" y="526" width="60" height="20" rx="2" fill="#dff3ec" stroke="#1f9a74" stroke-width="0.8"/>
+<text x="617.0" y="540" font-size="11" fill="#1f9a74" font-weight="600" text-anchor="middle" xml:space="preserve">…</text>
+<text x="50" y="567" font-size="11.5" fill="#666666" font-weight="400" text-anchor="start" xml:space="preserve">One flat child array per column, encoded exactly like a long-format column; offsets replace a series ordinal.</text>
+<rect x="860" y="110" width="552" height="470" rx="8" fill="#ffffff" stroke="#d6d6d1" stroke-width="1"/>
+<rect x="874" y="123" width="22" height="22" rx="11" fill="#191919" stroke="none" stroke-width="1"/>
+<text x="885" y="139" font-size="12" fill="#ffffff" font-weight="700" text-anchor="middle" xml:space="preserve">2</text>
+<text x="904" y="139" font-size="15" fill="#191919" font-weight="700" text-anchor="start" xml:space="preserve">Where the pruning / locating stats live</text>
+<rect x="876" y="160" width="520" height="86" rx="6" fill="#e3eefb" stroke="#257de0" stroke-width="1"/>
+<rect x="876" y="160" width="6" height="86" rx="3" fill="#257de0" stroke="none" stroke-width="1"/>
+<text x="894" y="182" font-size="13.5" fill="#257de0" font-weight="700" text-anchor="start" xml:space="preserve">A · Day manifest  FilePair</text>
+<rect x="1340.5" y="169" width="45.5" height="19" rx="9" fill="#257de0" stroke="none" stroke-width="1"/>
+<text x="1363.25" y="182" font-size="11" fill="#ffffff" font-weight="700" text-anchor="middle" xml:space="preserve">0 GET</text>
+<text x="894" y="200" font-size="11.5" fill="#666666" font-weight="400" text-anchor="start" font-style="italic" xml:space="preserve">manifest.pb.zst (cached on every pod)</text>
+<text x="894" y="220" font-size="12" fill="#257de0" font-weight="700" text-anchor="start" xml:space="preserve">•</text>
+<text x="906" y="220" font-size="12" fill="#191919" font-weight="700" text-anchor="start" xml:space="preserve">per pair</text>
+<text x="964.8" y="220" font-size="12" fill="#191919" font-weight="400" text-anchor="start" xml:space="preserve">dataPath, dataTail, rowCount, pairId, schemas,</text>
+<text x="906" y="237" font-size="12" fill="#666666" font-weight="400" text-anchor="start" xml:space="preserve">samples, sampleBytes, span [start, end)</text>
+<rect x="876" y="256" width="520" height="104" rx="6" fill="#fcebdc" stroke="#d9701c" stroke-width="1"/>
+<rect x="876" y="256" width="6" height="104" rx="3" fill="#d9701c" stroke="none" stroke-width="1"/>
+<text x="894" y="278" font-size="13.5" fill="#d9701c" font-weight="700" text-anchor="start" xml:space="preserve">B · Block directory (in tails.bin)</text>
+<rect x="1340.5" y="265" width="45.5" height="19" rx="9" fill="#d9701c" stroke="none" stroke-width="1"/>
+<text x="1363.25" y="278" font-size="11" fill="#ffffff" font-weight="700" text-anchor="middle" xml:space="preserve">0 GET</text>
+<text x="894" y="296" font-size="11.5" fill="#666666" font-weight="400" text-anchor="start" font-style="italic" xml:space="preserve">≈ 16 B per row block, ≈ 30 MB per day per cell</text>
+<text x="894" y="316" font-size="12" fill="#d9701c" font-weight="700" text-anchor="start" xml:space="preserve">•</text>
+<text x="906" y="316" font-size="12" fill="#191919" font-weight="700" text-anchor="start" xml:space="preserve">per block</text>
+<text x="971.4" y="316" font-size="12" fill="#191919" font-weight="400" text-anchor="start" xml:space="preserve">(firstRow, byteOffset, byteLength)</text>
+<text x="906" y="333" font-size="12" fill="#666666" font-weight="400" text-anchor="start" xml:space="preserve">→ maps the series slice's [rowFrom, rowTo) to one byte range</text>
+<text x="906" y="350" font-size="12" fill="#666666" font-weight="400" text-anchor="start" xml:space="preserve">→ exact byte count for the G4 limit, without the footer</text>
+<rect x="876" y="370" width="520" height="86" rx="6" fill="#e4e4df" stroke="#3d3d3a" stroke-width="1"/>
+<rect x="876" y="370" width="6" height="86" rx="3" fill="#3d3d3a" stroke="none" stroke-width="1"/>
+<text x="894" y="392" font-size="13.5" fill="#3d3d3a" font-weight="700" text-anchor="start" xml:space="preserve">C · Data-file footer (NOT in the tail pack)</text>
+<rect x="1346.8" y="379" width="39.2" height="19" rx="9" fill="#3d3d3a" stroke="none" stroke-width="1"/>
+<text x="1366.4" y="392" font-size="11" fill="#ffffff" font-weight="700" text-anchor="middle" xml:space="preserve">lazy</text>
+<text x="894" y="410" font-size="11.5" fill="#666666" font-weight="400" text-anchor="start" font-style="italic" xml:space="preserve">dtype · layout tree · segment map; location in FilePair.dataTail</text>
+<text x="894" y="430" font-size="12" fill="#3d3d3a" font-weight="700" text-anchor="start" xml:space="preserve">•</text>
+<text x="906" y="430" font-size="12" fill="#191919" font-weight="700" text-anchor="start" xml:space="preserve">first use</text>
+<text x="971.4" y="430" font-size="12" fill="#191919" font-weight="400" text-anchor="start" xml:space="preserve">fetched in parallel with the data GET</text>
+<text x="906" y="447" font-size="12" fill="#666666" font-weight="400" text-anchor="start" xml:space="preserve">→ footer disk cache; 1 extra GET per cold file, no extra round trip</text>
+<rect x="876" y="466" width="520" height="98" rx="6" fill="#ecece8" stroke="#7a7a74" stroke-width="1"/>
+<rect x="876" y="466" width="6" height="98" rx="3" fill="#7a7a74" stroke="none" stroke-width="1"/>
+<text x="894" y="488" font-size="13.5" fill="#7a7a74" font-weight="700" text-anchor="start" xml:space="preserve">D · No stats in the data file itself</text>
+<text x="894" y="506" font-size="11.5" fill="#666666" font-weight="400" text-anchor="start" font-style="italic" xml:space="preserve">no zone maps on any data column (V-D29)</text>
+<text x="894" y="526" font-size="12" fill="#7a7a74" font-weight="700" text-anchor="start" xml:space="preserve">•</text>
+<text x="906" y="526" font-size="12" fill="#191919" font-weight="700" text-anchor="start" xml:space="preserve">why</text>
+<text x="931.8" y="526" font-size="12" fill="#191919" font-weight="400" text-anchor="start" xml:space="preserve">value min/max never prunes a PromQL lookup;</text>
+<text x="906" y="543" font-size="12" fill="#666666" font-weight="400" text-anchor="start" xml:space="preserve">time and sample counts are already per series in the</text>
+<text x="906" y="560" font-size="12" fill="#666666" font-weight="400" text-anchor="start" xml:space="preserve">series file (min_ts, max_ts, dpCount)</text>
+<rect x="28" y="608" width="1384" height="300" rx="8" fill="#ffffff" stroke="#d6d6d1" stroke-width="1"/>
+<rect x="42" y="621" width="22" height="22" rx="11" fill="#191919" stroke="none" stroke-width="1"/>
+<text x="53" y="637" font-size="12" fill="#ffffff" font-weight="700" text-anchor="middle" xml:space="preserve">3</text>
+<text x="72" y="637" font-size="15" fill="#191919" font-weight="700" text-anchor="start" xml:space="preserve">Chunk (row block) layout: cut only at vShard-group edges (Rule 1, V-D7)</text>
+<text x="50" y="670" font-size="12" fill="#191919" font-weight="700" text-anchor="start" xml:space="preserve">one (ws, metric, ns) run, rows in vShard order 0 … 2047  (B = 11)</text>
+<text x="50" y="688" font-size="11.5" fill="#666666" font-weight="400" text-anchor="start" xml:space="preserve">2^7 = 128 alignment groups of 16 vShards each; showing groups 0–15 of 128</text>
+<rect x="51.0" y="706" width="81.75" height="26" rx="2" fill="#ecece8" stroke="#7a7a74" stroke-width="0.7"/>
+<text x="91.875" y="723" font-size="10.5" fill="#191919" font-weight="600" text-anchor="middle" xml:space="preserve">g0</text>
+<rect x="134.75" y="706" width="81.75" height="26" rx="2" fill="#ecece8" stroke="#7a7a74" stroke-width="0.7"/>
+<text x="175.625" y="723" font-size="10.5" fill="#191919" font-weight="600" text-anchor="middle" xml:space="preserve">g1</text>
+<rect x="218.5" y="706" width="81.75" height="26" rx="2" fill="#ecece8" stroke="#7a7a74" stroke-width="0.7"/>
+<text x="259.375" y="723" font-size="10.5" fill="#191919" font-weight="600" text-anchor="middle" xml:space="preserve">g2</text>
+<rect x="302.25" y="706" width="81.75" height="26" rx="2" fill="#ecece8" stroke="#7a7a74" stroke-width="0.7"/>
+<text x="343.125" y="723" font-size="10.5" fill="#191919" font-weight="600" text-anchor="middle" xml:space="preserve">g3</text>
+<rect x="386.0" y="706" width="81.75" height="26" rx="2" fill="#ecece8" stroke="#7a7a74" stroke-width="0.7"/>
+<text x="426.875" y="723" font-size="10.5" fill="#191919" font-weight="600" text-anchor="middle" xml:space="preserve">g4</text>
+<rect x="469.75" y="706" width="81.75" height="26" rx="2" fill="#ecece8" stroke="#7a7a74" stroke-width="0.7"/>
+<text x="510.625" y="723" font-size="10.5" fill="#191919" font-weight="600" text-anchor="middle" xml:space="preserve">g5</text>
+<rect x="553.5" y="706" width="81.75" height="26" rx="2" fill="#ecece8" stroke="#7a7a74" stroke-width="0.7"/>
+<text x="594.375" y="723" font-size="10.5" fill="#191919" font-weight="600" text-anchor="middle" xml:space="preserve">g6</text>
+<rect x="637.25" y="706" width="81.75" height="26" rx="2" fill="#ecece8" stroke="#7a7a74" stroke-width="0.7"/>
+<text x="678.125" y="723" font-size="10.5" fill="#191919" font-weight="600" text-anchor="middle" xml:space="preserve">g7</text>
+<rect x="721.0" y="706" width="81.75" height="26" rx="2" fill="#ecece8" stroke="#7a7a74" stroke-width="0.7"/>
+<text x="761.875" y="723" font-size="10.5" fill="#191919" font-weight="600" text-anchor="middle" xml:space="preserve">g8</text>
+<rect x="804.75" y="706" width="81.75" height="26" rx="2" fill="#ecece8" stroke="#7a7a74" stroke-width="0.7"/>
+<text x="845.625" y="723" font-size="10.5" fill="#191919" font-weight="600" text-anchor="middle" xml:space="preserve">g9</text>
+<rect x="888.5" y="706" width="81.75" height="26" rx="2" fill="#ecece8" stroke="#7a7a74" stroke-width="0.7"/>
+<text x="929.375" y="723" font-size="10.5" fill="#191919" font-weight="600" text-anchor="middle" xml:space="preserve">g10</text>
+<rect x="972.25" y="706" width="81.75" height="26" rx="2" fill="#ecece8" stroke="#7a7a74" stroke-width="0.7"/>
+<text x="1013.125" y="723" font-size="10.5" fill="#191919" font-weight="600" text-anchor="middle" xml:space="preserve">g11</text>
+<rect x="1056.0" y="706" width="81.75" height="26" rx="2" fill="#ecece8" stroke="#7a7a74" stroke-width="0.7"/>
+<text x="1096.875" y="723" font-size="10.5" fill="#191919" font-weight="600" text-anchor="middle" xml:space="preserve">g12</text>
+<rect x="1139.75" y="706" width="81.75" height="26" rx="2" fill="#ecece8" stroke="#7a7a74" stroke-width="0.7"/>
+<text x="1180.625" y="723" font-size="10.5" fill="#191919" font-weight="600" text-anchor="middle" xml:space="preserve">g13</text>
+<rect x="1223.5" y="706" width="81.75" height="26" rx="2" fill="#ecece8" stroke="#7a7a74" stroke-width="0.7"/>
+<text x="1264.375" y="723" font-size="10.5" fill="#191919" font-weight="600" text-anchor="middle" xml:space="preserve">g14</text>
+<rect x="1307.25" y="706" width="81.75" height="26" rx="2" fill="#ecece8" stroke="#7a7a74" stroke-width="0.7"/>
+<text x="1348.125" y="723" font-size="10.5" fill="#191919" font-weight="600" text-anchor="middle" xml:space="preserve">g15</text>
+<rect x="51.0" y="750" width="249.25" height="30" rx="3" fill="#dff3ec" stroke="#1f9a74" stroke-width="1"/>
+<text x="175.625" y="769" font-size="11" fill="#1f9a74" font-weight="700" text-anchor="middle" xml:space="preserve">block 0</text>
+<rect x="302.25" y="750" width="81.75" height="30" rx="3" fill="#dff3ec" stroke="#1f9a74" stroke-width="1"/>
+<text x="343.125" y="769" font-size="11" fill="#1f9a74" font-weight="700" text-anchor="middle" xml:space="preserve">block 1</text>
+<rect x="386.0" y="750" width="333.0" height="30" rx="3" fill="#dff3ec" stroke="#1f9a74" stroke-width="1"/>
+<text x="552.5" y="769" font-size="11" fill="#1f9a74" font-weight="700" text-anchor="middle" xml:space="preserve">block 2  (small groups merged)</text>
+<rect x="721.0" y="750" width="81.75" height="30" rx="3" fill="#dff3ec" stroke="#1f9a74" stroke-width="1"/>
+<text x="761.875" y="769" font-size="11" fill="#1f9a74" font-weight="700" text-anchor="middle" xml:space="preserve">block 3</text>
+<rect x="804.75" y="750" width="81.75" height="30" rx="3" fill="#dff3ec" stroke="#1f9a74" stroke-width="1"/>
+<text x="845.625" y="769" font-size="11" fill="#1f9a74" font-weight="700" text-anchor="middle" xml:space="preserve">block 4</text>
+<rect x="888.5" y="750" width="249.25" height="30" rx="3" fill="#dff3ec" stroke="#1f9a74" stroke-width="1"/>
+<text x="1013.125" y="769" font-size="11" fill="#1f9a74" font-weight="700" text-anchor="middle" xml:space="preserve">block 5</text>
+<rect x="1139.75" y="750" width="249.25" height="30" rx="3" fill="#dff3ec" stroke="#1f9a74" stroke-width="1"/>
+<text x="1264.375" y="769" font-size="11" fill="#1f9a74" font-weight="700" text-anchor="middle" xml:space="preserve">block 6 …</text>
+<text x="50" y="800" font-size="11.5" fill="#666666" font-weight="400" text-anchor="start" xml:space="preserve">row blocks: merge groups until min-block-samples (32k); split a group at max-block-samples (128k); small runs merge across ns / metric edges</text>
+<rect x="51.0" y="816" width="333.0" height="22" rx="3" fill="#e3eefb" stroke="#257de0" stroke-width="1"/>
+<text x="217.5" y="831" font-size="11" fill="#257de0" font-weight="700" text-anchor="middle" xml:space="preserve">leaf 0: vShards 0–63</text>
+<rect x="386.0" y="816" width="333.0" height="22" rx="3" fill="#257de0" stroke="#257de0" stroke-width="1"/>
+<text x="552.5" y="831" font-size="11" fill="#ffffff" font-weight="700" text-anchor="middle" xml:space="preserve">leaf 1: vShards 64–127</text>
+<rect x="721.0" y="816" width="333.0" height="22" rx="3" fill="#e3eefb" stroke="#257de0" stroke-width="1"/>
+<text x="887.5" y="831" font-size="11" fill="#257de0" font-weight="700" text-anchor="middle" xml:space="preserve">leaf 2: vShards 128–191</text>
+<rect x="1056.0" y="816" width="333.0" height="22" rx="3" fill="#e3eefb" stroke="#257de0" stroke-width="1"/>
+<text x="1222.5" y="831" font-size="11" fill="#257de0" font-weight="700" text-anchor="middle" xml:space="preserve">leaf 3: vShards 192–255</text>
+<text x="50" y="860" font-size="11.5" fill="#666666" font-weight="400" text-anchor="start" xml:space="preserve">N = 32 query shards → 4 groups per leaf. For any N ≤ 128 a slice is whole groups, so slice edges fall on block edges (zero over-read); above 128, at most one partial block per edge.</text>
+<text x="50" y="877" font-size="11.5" fill="#666666" font-weight="400" text-anchor="start" xml:space="preserve">Cutting at every vShard instead would give 3.5–7M blocks/day and 2–8 GB of footers per day (§10.1).</text>
+<rect x="28" y="930" width="1384" height="335" rx="8" fill="#ffffff" stroke="#d6d6d1" stroke-width="1"/>
+<rect x="42" y="943" width="22" height="22" rx="11" fill="#191919" stroke="none" stroke-width="1"/>
+<text x="53" y="959" font-size="12" fill="#ffffff" font-weight="700" text-anchor="middle" xml:space="preserve">4</text>
+<text x="72" y="959" font-size="15" fill="#191919" font-weight="700" text-anchor="start" xml:space="preserve">Physical byte order: block-major segments, footer last (not packed)</text>
+<rect x="50" y="1050" width="187.5177304964539" height="46" rx="2" fill="#dff3ec" stroke="#1f9a74" stroke-width="0.8"/>
+<text x="143.75886524822695" y="1077.0" font-size="10.5" fill="#1f9a74" font-weight="600" text-anchor="middle" xml:space="preserve">block 0</text>
+<rect x="240.5177304964539" y="1050" width="187.5177304964539" height="46" rx="2" fill="#e3eefb" stroke="#257de0" stroke-width="0.8"/>
+<text x="334.2765957446809" y="1077.0" font-size="10.5" fill="#257de0" font-weight="600" text-anchor="middle" xml:space="preserve">block 1</text>
+<rect x="431.0354609929078" y="1050" width="187.5177304964539" height="46" rx="2" fill="#dff3ec" stroke="#1f9a74" stroke-width="0.8"/>
+<text x="524.7943262411347" y="1077.0" font-size="10.5" fill="#1f9a74" font-weight="600" text-anchor="middle" xml:space="preserve">block 2</text>
+<rect x="621.5531914893618" y="1050" width="93.75886524822695" height="46" rx="2" fill="#f1f1ee" stroke="#b9b9b3" stroke-width="0.8"/>
+<text x="668.4326241134753" y="1077.0" font-size="10.5" fill="#191919" font-weight="600" text-anchor="middle" xml:space="preserve">…</text>
+<rect x="718.3120567375887" y="1050" width="187.5177304964539" height="46" rx="2" fill="#dff3ec" stroke="#1f9a74" stroke-width="0.8"/>
+<text x="812.0709219858156" y="1077.0" font-size="10.5" fill="#1f9a74" font-weight="600" text-anchor="middle" xml:space="preserve">block k</text>
+<rect x="908.8297872340427" y="1050" width="393.7872340425532" height="46" rx="2" fill="#e4e4df" stroke="#3d3d3a" stroke-width="0.8"/>
+<text x="1105.7234042553193" y="1070.5" font-size="10.5" fill="#3d3d3a" font-weight="600" text-anchor="middle" xml:space="preserve">footer: dtype · layout tree ·</text>
+<text x="1105.7234042553193" y="1083.5" font-size="10.5" fill="#3d3d3a" font-weight="600" text-anchor="middle" xml:space="preserve">segment map (per-block segments)</text>
+<rect x="1305.617021276596" y="1050" width="84.38297872340425" height="46" rx="2" fill="#e4e4df" stroke="#3d3d3a" stroke-width="0.8"/>
+<text x="1347.8085106382982" y="1070.5" font-size="10.5" fill="#3d3d3a" font-weight="600" text-anchor="middle" xml:space="preserve">post-</text>
+<text x="1347.8085106382982" y="1083.5" font-size="10.5" fill="#3d3d3a" font-weight="600" text-anchor="middle" xml:space="preserve">script</text>
+<text x="50" y="1038" font-size="11" fill="#666666" font-weight="400" text-anchor="start" xml:space="preserve">byte 0</text>
+<text x="1390" y="1110" font-size="11" fill="#666666" font-weight="400" text-anchor="end" xml:space="preserve">EOF</text>
+<path d="M240.5177304964539,1044 q0,-10 10,-10 H324.2765957446809 q10,0 10,-10 q0,10 10,10 H418.0354609929078 q10,0 10,10" stroke="#257de0" stroke-width="1.4" fill="none"/>
+<text x="334.2765957446809" y="1002" font-size="12" fill="#257de0" font-weight="700" text-anchor="middle" xml:space="preserve">leaf 1's slice = 1 GET</text>
+<text x="334.2765957446809" y="1016" font-size="11" fill="#666666" font-weight="400" text-anchor="middle" xml:space="preserve">byteOffset + byteLength from the block directory</text>
+<path d="M908.8297872340427,1044 q0,-10 10,-10 H1139.4148936170213 q10,0 10,-10 q0,10 10,10 H1380.0000000000002 q10,0 10,10" stroke="#3d3d3a" stroke-width="1.4" fill="none"/>
+<text x="1149.4148936170213" y="1002" font-size="12" fill="#3d3d3a" font-weight="700" text-anchor="middle" xml:space="preserve">data-file tail: loaded lazily</text>
+<text x="1149.4148936170213" y="1016" font-size="11" fill="#666666" font-weight="400" text-anchor="middle" xml:space="preserve">parallel GET on first use → footer disk cache</text>
+<path d="M240.5177304964539,1096 L50,1154" stroke="#257de0" stroke-width="1" fill="none"/>
+<path d="M428.0354609929078,1096 L1390,1154" stroke="#257de0" stroke-width="1" fill="none"/>
+<text x="720.0" y="1144" font-size="11.5" fill="#257de0" font-weight="700" text-anchor="middle" xml:space="preserve">inside one row block (a file with ds-gauge and prom-counter): all columns for these rows, back to back</text>
+<rect x="50" y="1158" width="69.65789473684211" height="40" rx="2" fill="#ecece8" stroke="#7a7a74" stroke-width="0.8"/>
+<text x="84.82894736842105" y="1182.0" font-size="10.5" fill="#191919" font-weight="600" text-anchor="middle" xml:space="preserve">row</text>
+<rect x="121.15789473684211" y="1158" width="92.87719298245614" height="40" rx="2" fill="#dff3ec" stroke="#1f9a74" stroke-width="0.8"/>
+<text x="167.5964912280702" y="1175.5" font-size="10.5" fill="#1f9a74" font-weight="600" text-anchor="middle" xml:space="preserve">ts</text>
+<text x="167.5964912280702" y="1188.5" font-size="10.5" fill="#1f9a74" font-weight="600" text-anchor="middle" xml:space="preserve">offsets</text>
+<rect x="215.53508771929825" y="1158" width="174.14473684210526" height="40" rx="2" fill="#dff3ec" stroke="#1f9a74" stroke-width="0.8"/>
+<text x="302.6074561403509" y="1175.5" font-size="10.5" fill="#1f9a74" font-weight="600" text-anchor="middle" xml:space="preserve">ts</text>
+<text x="302.6074561403509" y="1188.5" font-size="10.5" fill="#1f9a74" font-weight="600" text-anchor="middle" xml:space="preserve">elements</text>
+<rect x="391.1798245614035" y="1158" width="92.87719298245614" height="40" rx="2" fill="#ecece8" stroke="#7a7a74" stroke-width="0.8"/>
+<text x="437.61842105263156" y="1175.5" font-size="10.5" fill="#191919" font-weight="600" text-anchor="middle" xml:space="preserve">ds-gauge</text>
+<text x="437.61842105263156" y="1188.5" font-size="10.5" fill="#191919" font-weight="600" text-anchor="middle" xml:space="preserve">validity</text>
+<rect x="485.5570175438596" y="1158" width="116.09649122807018" height="40" rx="2" fill="#dff3ec" stroke="#1f9a74" stroke-width="0.8"/>
+<text x="543.6052631578947" y="1175.5" font-size="10.5" fill="#1f9a74" font-weight="600" text-anchor="middle" xml:space="preserve">min</text>
+<text x="543.6052631578947" y="1188.5" font-size="10.5" fill="#1f9a74" font-weight="600" text-anchor="middle" xml:space="preserve">off · el</text>
+<rect x="603.1535087719298" y="1158" width="116.09649122807018" height="40" rx="2" fill="#dff3ec" stroke="#1f9a74" stroke-width="0.8"/>
+<text x="661.2017543859648" y="1175.5" font-size="10.5" fill="#1f9a74" font-weight="600" text-anchor="middle" xml:space="preserve">max</text>
+<text x="661.2017543859648" y="1188.5" font-size="10.5" fill="#1f9a74" font-weight="600" text-anchor="middle" xml:space="preserve">off · el</text>
+<rect x="720.7499999999999" y="1158" width="116.09649122807018" height="40" rx="2" fill="#dff3ec" stroke="#1f9a74" stroke-width="0.8"/>
+<text x="778.798245614035" y="1175.5" font-size="10.5" fill="#1f9a74" font-weight="600" text-anchor="middle" xml:space="preserve">sum</text>
+<text x="778.798245614035" y="1188.5" font-size="10.5" fill="#1f9a74" font-weight="600" text-anchor="middle" xml:space="preserve">off · el</text>
+<rect x="838.34649122807" y="1158" width="92.87719298245614" height="40" rx="2" fill="#dff3ec" stroke="#1f9a74" stroke-width="0.8"/>
+<text x="884.7850877192981" y="1175.5" font-size="10.5" fill="#1f9a74" font-weight="600" text-anchor="middle" xml:space="preserve">count</text>
+<text x="884.7850877192981" y="1188.5" font-size="10.5" fill="#1f9a74" font-weight="600" text-anchor="middle" xml:space="preserve">off · el</text>
+<rect x="932.7236842105261" y="1158" width="116.09649122807018" height="40" rx="2" fill="#dff3ec" stroke="#1f9a74" stroke-width="0.8"/>
+<text x="990.7719298245612" y="1175.5" font-size="10.5" fill="#1f9a74" font-weight="600" text-anchor="middle" xml:space="preserve">avg</text>
+<text x="990.7719298245612" y="1188.5" font-size="10.5" fill="#1f9a74" font-weight="600" text-anchor="middle" xml:space="preserve">off · el</text>
+<rect x="1050.3201754385964" y="1158" width="116.09649122807018" height="40" rx="2" fill="#ecece8" stroke="#7a7a74" stroke-width="0.8"/>
+<text x="1108.3684210526314" y="1175.5" font-size="10.5" fill="#191919" font-weight="600" text-anchor="middle" xml:space="preserve">prom-counter</text>
+<text x="1108.3684210526314" y="1188.5" font-size="10.5" fill="#191919" font-weight="600" text-anchor="middle" xml:space="preserve">validity</text>
+<rect x="1167.9166666666665" y="1158" width="116.09649122807018" height="40" rx="2" fill="#dff3ec" stroke="#1f9a74" stroke-width="0.8"/>
+<text x="1225.9649122807016" y="1175.5" font-size="10.5" fill="#1f9a74" font-weight="600" text-anchor="middle" xml:space="preserve">last</text>
+<text x="1225.9649122807016" y="1188.5" font-size="10.5" fill="#1f9a74" font-weight="600" text-anchor="middle" xml:space="preserve">off · el</text>
+<rect x="1285.5131578947367" y="1158" width="104.48684210526316" height="40" rx="2" fill="#f1f1ee" stroke="#b9b9b3" stroke-width="0.8"/>
+<text x="1337.7565789473683" y="1175.5" font-size="10.5" fill="#191919" font-weight="600" text-anchor="middle" xml:space="preserve">null runs of</text>
+<text x="1337.7565789473683" y="1188.5" font-size="10.5" fill="#191919" font-weight="600" text-anchor="middle" xml:space="preserve">other rows</text>
+<text x="50" y="1220" font-size="11.5" fill="#666666" font-weight="400" text-anchor="start" xml:space="preserve">Compression is local to a row block, so any block decodes on its own. Columns of schemas absent from the slice are near-zero null runs inside the range; the coalescer skips a large unneeded column only past coalesce-max-gap.</text>
+<text x="50" y="1237" font-size="11.5" fill="#666666" font-weight="400" text-anchor="start" xml:space="preserve">zstd is not used for samples (it defeats block-local random access). Block-major order needs a custom LayoutStrategy + segment sink (spike V-S2).</text>
+</svg>
