@@ -14,7 +14,7 @@
 
 1. [Summary](#1-summary)
 2. [Motivation, Requirements, Non-Goals](#2-motivation-requirements-non-goals)
-3. [Decision Log](#3-decision-log)
+3. [Decision Log](#3-decision-log) (3.1 [Why Vortex, not Parquet](#31-why-vortex-not-parquet-v-d1))
 4. [Background: Today's Downsample Path](#4-background-todays-downsample-path)
 5. [Query Sharding: Virtual Shards (vShards)](#5-query-sharding-virtual-shards-vshards)
 6. [Data Model: Series File and Data File](#6-data-model-series-file-and-data-file)
@@ -142,7 +142,7 @@ flowchart LR
 
 | # | Decision | Status |
 |---|---|---|
-| V-D1 | Container: **Vortex** files | Proposed |
+| V-D1 | Container: **Vortex** files, not Parquet (§3.1) | Proposed |
 | V-D2 | **Native typed samples** as per-series lists (`ts: List<i64>`, values `List<f64>`, one list per series per file); no `BinaryVector` blobs | Proposed |
 | V-D3 | **Iteration 1 uses only existing Vortex encodings.** Custom encodings (e.g. delta-delta, XOR, histogram-specific) can be added later for new days; files that use them need FiloDB's encoding plugin to be read (§17). | Proposed |
 | V-D4 | **Two files per tier per file set** (a key range of the span): a **series file** (labels, keys, hashes, per-series stats) and a **data file** (timestamps and values). Compliance rewrites (redacting labels, deleting series) touch only the series file (§12.8). | Proposed |
@@ -171,6 +171,67 @@ flowchart LR
 | V-D27 | **`series_hash`**: a 64-bit hash of all of a series' labels in canonical order (XXH64, its own seed, versioned with `SeriesHashing`), stored in the series file only and recomputed by compliance rewrites. It identifies a series independently of vShards and colocation, and is a fast pre-key for cross-day alignment and an identity for external engines. | Proposed |
 | V-D28 | **Compliance by series-file rewrite** (§12.8): any label except the sort-order columns can be redacted or nulled, and a series deleted by a `deleted` tombstone, through an append-only compliance ledger applied by every later write. Data files are not rewritten; deleted series' data rows disappear at the next data-file rewrite or expiry. | Proposed |
 | V-D29 | **Data-file footers stay out of the tail pack.** The tail pack holds the series files' tails (footer, zone maps, sparse key index) and a small **block directory** per data file: first row, byte offset and length of each row block. Data-file footers are loaded on first use into a bounded disk cache, fetched in parallel with the slice's data range, and data-file columns carry no zone maps. This keeps per-pod metadata at about 4–13 GB on disk for 35 days instead of 74–294 GB (§10.1). | Proposed; sizes measured in V-S3 |
+
+### 3.1 Why Vortex, not Parquet (V-D1)
+
+![Why Vortex over Parquet: how a sample column is stored and read in each format, the case for Vortex, and the trade-offs with their mitigations](images/vortex-vs-parquet.svg)
+
+*The same column in both formats. Parquet decompresses a whole page with a general-purpose codec
+before decoding and filtering, and gets time-series compression only through opaque custom blobs.
+Vortex keeps lightweight, self-describing encodings, works on the encoded data, and hands Arrow arrays
+to DataFusion and Flight.*
+
+**The case for Vortex**
+
+1. **Standard encodings that outside readers already understand.** Vortex's built-in encodings (ALP
+   for floats, FastLanes delta / FoR / bit-packing for integers and timestamps, FSST and dictionaries
+   for strings, run-end, sparse, constant) give time-series compression close to FiloDB's own vectors
+   without anything custom (V-D3, §9.3). Every stock Vortex reader decodes them, so DataFusion, DuckDB,
+   Spark, Polars and Python read our files directly (§17). Parquet's built-in encodings (PLAIN,
+   dictionary, DELTA_BINARY_PACKED, BYTE_STREAM_SPLIT) plus zstd compress floats and timestamps less
+   well; the superseded Parquet design matched FiloDB's compression only by storing FiloDB
+   `BinaryVector` blobs in binary cells, which no engine can read without FiloDB's decoders.
+2. **Custom encodings where they pay off.** Encodings are pluggable in Vortex: a new encoding
+   registers with the reader and nests inside the built-in cascade, per column and per row block.
+   Histograms (§11) and later delta-delta or XOR for samples can be added this way, for new days only,
+   while the rest of the file stays standard (§18). Parquet's encodings are fixed by its specification,
+   so the only way to add one is an opaque blob.
+3. **Arrow, Flight and DataFusion are native.** Vortex arrays convert to Arrow zero-copy, and Vortex
+   ships a DataFusion integration. That matches where FiloDB's query engine is heading: Arrow Flight
+   dispatch (`FlightPlanDispatcher`, Arrow-serialized range vectors) and DataFusion-based execution.
+   The reader library can hand Arrow batches to a leaf or a Flight stream without a format conversion
+   (§17). Parquet also decodes to Arrow, but only after decompressing and decoding whole pages.
+4. **Pushdown on compressed data, with SIMD.** Vortex evaluates filters and aggregates directly on
+   encoded arrays instead of decompressing everything first. Its encodings are built for vectorized
+   execution: FastLanes bit-packing, delta and FoR lay values out so SIMD kernels process 1,024 values
+   at a time, ALP decodes floats with a few vector instructions, and dictionary and FSST arrays
+   compare codes rather than strings. A filter runs over the compact codes, a run-end or constant
+   array answers a comparison or a count, sum, min or max once per run, and only the rows that
+   survive are ever decoded. Queries therefore never pay to decompress all the data they touch, which
+   saves CPU, memory bandwidth and decode memory (the G8 budget, §15). This design already uses it
+   for label filters on dictionary codes, for slice location from the run ends of `metric`, `ns` and
+   `vShard`, and for sample-limit checks from `dpCount`, all before a sample byte is fetched (§14.4,
+   §15); range functions and aggregations can follow once they move into Rust. Parquet decompresses
+   each page with a general-purpose codec (zstd, snappy) and decodes it before any compute; it can
+   skip pages and row groups by statistics, page indexes and bloom filters, but not compute on what
+   it reads.
+5. **Alignment with Prometheus.rs.** Prometheus.rs is moving toward Vortex. Using the same format and
+   encodings lets FiloDB reuse its work, such as time-series encodings, readers and query operators,
+   and share data with it, with less integration effort than a Parquet-based store.
+6. **Faster.** Vortex's own benchmarks report about 100× faster random access than modern Parquet,
+   10–20× faster scans and about 5× faster writes, at similar compression. A leaf reads small slices
+   at random offsets in many files, which is exactly the random-access case. These are the project's
+   numbers, without published methodology on the project page; spikes V-S2 and V-S4 measure them on
+   our data.
+
+**Trade-offs**
+
+| Trade-off | Mitigation |
+|---|---|
+| **Java support is behind, so JNI serves downsampled data until the query path is in Rust.** The Rust library is the reference; the Java binding and the Spark 4 connector lag it. Scala shards call the Rust reader and Spark executors call the Rust writer: a bridge to build, test and operate, native memory outside JVM accounting, and crashes or leaks that cross languages | Writer and reader are in Rust (V-D8); the JVM sees only a narrow JNI API and FiloDB vector formats (§13). Bridge rules (§13.3), budgets enforced in Rust (`native-memory-max-bytes`, G8), fault-injection tests (§22, V-R5). FiloDB already ships Rust over JNI (Tantivy index, SIMD vectors). The bridge shrinks as execution moves to Rust and DataFusion |
+| **Younger project, narrower ecosystem.** Parquet is read by every engine and warehouse; Vortex support is newer and Iceberg support is "coming soon". The file format is stable from 0.36.0, but library APIs change between versions (Vortex is an incubation-stage LF AI & Data project). Parquet has standard bloom filters and page indexes; Vortex has zone maps but no documented bloom-filter layout yet | Pin versions; keep Vortex behind `filodb_ds_writer` and `filodb_ds_reader`; record the format and Vortex version per file and day (V-D11, V-R2). Stock readers cover DataFusion, DuckDB, Spark, Polars and Python, and discovery goes through FiloDB manifests until a catalog supports Vortex (V-O15). Bloom filters are planned for Vortex and can be added for new days when ready; until then sorted keys, the sparse key index and dictionary checks cover the PromQL path (V-O5) |
+| **Custom encodings cost interop.** A file that uses one (e.g. for histograms) needs FiloDB's encoding plugin in every outside reader | Custom encodings only where they pay off; an optional canonical layout with built-in encodings, or the plugin shipped for DataFusion, DuckDB and Python (V-O8) |
+| **Less operational familiarity.** Fewer engineers and tools know Vortex than Parquet | The `vx` CLI for file inspection, the shared reader library, and the DuckDB/Python readers for ad-hoc checks (§17) |
 
 ---
 
@@ -874,8 +935,13 @@ slice at about one GET per file and few wasted bytes.
   addressed by rows.
 
 **Rule 2: block-major segment order.**
-- By default, columnar writers emit each column's blocks together, so a slice across about 6–10 columns
-  becomes 6–10 separate byte ranges spread across the file.
+- **The layout is a row-group shape:** `zoned → chunked → struct`, one chunk per row block holding
+  every column of that block, as a Parquet row group does. Vortex readers read any layout tree.
+- **Vortex's default writer builds a different one.** Its default write strategy splits columns first,
+  cuts each column into its own row blocks and ~1 MiB segments, and buffers each column's chunks so
+  they sit together on disk (`vortex-file/src/strategy.rs`). Block boundaries then differ per column,
+  and a slice across about 10–12 column streams becomes 10–12 separate byte ranges, each its own GET.
+  For a 30-day query that is about 10.5k GETs instead of 1,920.
 - The writer instead emits, in each file, all columns of block *k* before block *k*+1, then the footer
   (figure above). A slice's rows are **one contiguous byte range per file: one GET per file per
   leaf**.
@@ -884,8 +950,13 @@ slice at about one GET per file and few wasted bytes.
 - **Writer mechanics.** The two files are produced in parallel as series are appended. The writer
   spools each file's segments to a local temp file and finishes it at close, recording final segment
   offsets in the footer.
-- **Feasibility is open (spike V-S2).** This needs a custom Vortex `LayoutStrategy` and segment sink.
-  Without block-major order, GETs per slice multiply by the number of columns.
+- **Our own write strategy (spike V-S2).** FiloDB composes a rows-first strategy from Vortex's
+  existing strategy components: repartition rows at Rule 1's cuts, then per chunk a struct of
+  compressed columns (zoned stats, dictionary, compressing, flat), without the per-column buffering;
+  the same strategy places the series file's zone-map segments next to the footer (§8.5, V-O34). It
+  plugs in through `VortexWriteOptions::with_strategy`, and the writer streams segments in the order
+  the strategy emits them, so no fork is needed. Dictionaries become per block, as in Parquet row groups, instead of per
+  column. Without block-major order, GETs per slice multiply by the number of column streams.
 
 **Rule 3: aligned rows.** Both files of a pair have the same row count and pair ID, enforced at close
 (§12.4).
@@ -1760,14 +1831,8 @@ batches ahead of the consumer.
 
 ## 18. Forward Compatibility and Evolution
 
-- **Why Vortex (V-D1).**
-  - Its random access works on compressed chunks.
-  - Its lightweight encodings (ALP, FastLanes, FSST) suit timestamps, floats and labels.
-  - It has no row groups, so the series and data files are cut into row blocks independently.
-  - It is Arrow-native, has DataFusion and DuckDB integrations, and is governed under the Linux
-    Foundation.
-  - The trade-offs: it is younger than older columnar formats, the Java and C++ bindings are thinner
-    than Rust's, and bloom filters aren't documented (V-O5). V-S2 and V-S3 test whether the bet holds.
+- **Why Vortex (V-D1).** See §3.1 for the case against Parquet and the trade-offs. V-S2 and V-S3
+  test whether the bet holds.
 - **Container stability.** Vortex promises that files written by 0.36.0 or later stay readable by later
   releases; library APIs may still change. The writer's Vortex version is pinned and recorded per day
   (V-D11). Upgrades roll out readers first, then writers.
@@ -1966,7 +2031,7 @@ filodb.vortex-downsample {
 
 | # | Spike | Output |
 |---|---|---|
-| V-S2 | **Block-major segment order, vShard-group-aligned row blocks and block spooling** with a custom `LayoutStrategy` and segment sink; `List` columns read by row range without an extra round trip for offsets; decoding from a footer and segment bytes fetched by FiloDB's own segment source, without parsing every block's layout up front, so a lazily loaded footer's GET can run in parallel with the data GET (V-D29); stock readers still read the files | Go or no-go for V-D7 |
+| V-S2 | **Block-major segment order, vShard-group-aligned row blocks and block spooling** with a rows-first write strategy composed from Vortex's strategy components (`zoned → chunked → struct`, no per-column buffering), including zone-map placement in the tail; `List` columns read by row range without an extra round trip for offsets; decoding from a footer and segment bytes fetched by FiloDB's own segment source, without parsing every block's layout up front, so a lazily loaded footer's GET can run in parallel with the data GET (V-D29); stock readers still read the files | Go or no-go for V-D7 |
 | V-S3 | **Footer size** per day vs row-block sizes and `block-align-bits`, shredded labels and schemas per file: bytes per segment and per block, series-tail and block-directory size, data-footer size and parse time; whether layout subtrees load lazily; `target-file-bytes` vs stage 4 runtime. Gate: resident metadata within the per-pod budget, proposed 8 GB on disk for 35 days (§10.1) | Row-block and file-size defaults; per-pod metadata footprint; go or no-go for V-D7 |
 | V-S4 | **JNI handoff.** Lookup and scan through the bridge into `RawDataRangeVector`: CPU, GC and memory vs the Cassandra DS path | Confirms V-D9, or motivates Arrow readers in Scala |
 | V-S5 | **Label storage: shredded Variant vs map + promoted columns**, same promotion set, on one real production day. Include a workspace with many label names and a high-cardinality one. See §21.1. | Go or no-go for V-D23 |
@@ -2043,7 +2108,7 @@ single logical `labels` view in the reader library.
 | V-O2 | ~~Window sections in one file per resolution, or day-major order?~~ | **Resolved:** one span per file pair (V-D16); no sub-day windows |
 | V-O3 | ~~Per-resolution columns in the series file~~ | **Resolved:** each tier has its own series file (V-D4) |
 | V-O4 | Engine support for reading shredded Variant and pushing filters into shredded fields: Vortex scan, DataFusion, DuckDB, Spark, Trino | Docs to review; affects interop, not the PromQL path |
-| V-O5 | Bloom-filter-like pruning for high-NDV labels | Investigate `vortex-index` and the `indexed` layout |
+| V-O5 | Bloom-filter-like pruning for high-NDV labels | Bloom filters are planned for Vortex; adopt them for new days when ready. Meanwhile investigate `vortex-index` and the `indexed` layout |
 | V-O6 | Is piecewise sequence a serialized encoding or compute-only? | Affects the `ts` encoding |
 | V-O7 | Range-aware fan-out: size the leaf count from manifest stats so long, low-cardinality ranges use few leaves | Needed for long retention |
 | V-O8 | Histogram interop: custom encoding plus a plugin, or a canonical built-in layout | §11 |
@@ -2071,7 +2136,8 @@ single logical `labels` view in the reader library.
 
 | # | Risk | Mitigation |
 |---|---|---|
-| V-R1 | Block-major segment order not achievable without forking Vortex | V-S2 first. Fallback: accept more GETs per slice. |
+| V-R1 | ~~A rows-first write strategy (block-major order) not achievable without forking Vortex~~ | **Retired:** `VortexWriteOptions::with_strategy` takes a caller-supplied `LayoutStrategy`, and the writer streams segments to the file in the order the strategy emits them (`vortex-file/src/writer.rs`, checked 2026-12-31). Residual: strategy API churn (V-R2); V-S2 confirms `BufferedSegmentSink` keeps arrival order |
+| V-R11 | Reader-side layout access: `List` columns not readable by row range without an extra round trip for offsets, or Vortex unable to decode from a footer and segments fetched by FiloDB's segment source without parsing every block's layout up front | V-S2. Fallback: footer GET before the data GET on a cold file (one more round trip) and parse time in cold latency (§10.1, V-D29) |
 | V-R2 | Vortex API churn | Pin versions; keep Vortex behind `filodb_ds_writer` and `filodb_ds_reader` |
 | V-R3 | Decoded handoff raises JVM-side memory and CPU | G8; V-S4; Arrow readers or Rust range functions later |
 | V-R4 | Custom histogram encodings reduce interop | V-O8 |
@@ -2120,7 +2186,7 @@ What each major choice buys and what it costs. Items marked with an open are to 
 |---|---|
 | A lookup jumps to the right zones without reading the file's key columns, with no GET, because the index is in the cached tail | Row-block size is a direct trade: smaller blocks prune better but make footers larger. Every pod caches every series tail and block directory of every retained day, and data footers as touched (V-D29, V-S3, V-R6) |
 | Column zone maps also prune by time and on shredded labels, and stock Vortex readers can use them | Stock readers can't use the key index, only the zone maps (§17) |
-| | Needs a custom Vortex layout and zone maps placed in the tail (V-S2, V-R1) |
+| | Needs our own rows-first write strategy, which also places zone maps in the tail (V-S2) |
 
 **Daily file pairs per tier (V-D4, V-D5, V-D17)**
 

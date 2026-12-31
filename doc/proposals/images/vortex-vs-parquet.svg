@@ -1,0 +1,128 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1440" height="1166" viewBox="0 0 1440 1166" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" role="img" aria-label="Why Vortex over Parquet: how a sample column is stored and read, the case for Vortex, and trade-offs with mitigations">
+<rect width="1440" height="1166" fill="#f6f6f4"/>
+<defs><marker id="arr" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#666666"/></marker></defs>
+<text x="28" y="42" font-size="22" fill="#191919" font-weight="700" text-anchor="start" xml:space="preserve">Why Vortex files, not Parquet (V-D1, §3.1)</text>
+<text x="28" y="66" font-size="13.5" fill="#666666" font-weight="400" text-anchor="start" xml:space="preserve">Standard encodings that stay readable, extensible where it pays off, computed on before decompression, and native to Arrow, Flight and DataFusion.</text>
+<rect x="28" y="86" width="1384" height="330" rx="8" fill="#ffffff" stroke="#d6d6d1" stroke-width="1"/>
+<rect x="42" y="99" width="22" height="22" rx="11" fill="#191919" stroke="none" stroke-width="1"/>
+<text x="53" y="115" font-size="12" fill="#ffffff" font-weight="700" text-anchor="middle" xml:space="preserve">1</text>
+<text x="72" y="115" font-size="15" fill="#191919" font-weight="700" text-anchor="start" xml:space="preserve">The same sample column in each format</text>
+<text x="50" y="146" font-size="15" fill="#191919" font-weight="700" text-anchor="start" xml:space="preserve">Parquet</text>
+<text x="50" y="163" font-size="11" fill="#666666" font-weight="400" text-anchor="start" xml:space="preserve">page = encoded values</text>
+<text x="50" y="177" font-size="11" fill="#666666" font-weight="400" text-anchor="start" xml:space="preserve">+ general-purpose codec</text>
+<rect x="210" y="128" width="250" height="58" rx="6" fill="#ecece8" stroke="#7a7a74" stroke-width="1.2"/>
+<text x="222" y="150" font-size="12.5" fill="#191919" font-weight="700" text-anchor="start" xml:space="preserve">Page in a column chunk</text>
+<text x="222" y="167" font-size="11" fill="#191919" font-weight="400" text-anchor="start" xml:space="preserve">PLAIN · dictionary · DELTA_BINARY_PACKED</text>
+<text x="222" y="181" font-size="11" fill="#191919" font-weight="400" text-anchor="start" xml:space="preserve">· BYTE_STREAM_SPLIT, then zstd</text>
+<line x1="464" y1="157.0" x2="490" y2="157.0" stroke="#666666" stroke-width="1.5" marker-end="url(#arr)"/>
+<rect x="494" y="128" width="200" height="58" rx="6" fill="#fcebdc" stroke="#d9701c" stroke-width="1.2"/>
+<text x="506" y="150" font-size="12.5" fill="#d9701c" font-weight="700" text-anchor="start" xml:space="preserve">Decompress the whole page</text>
+<text x="506" y="167" font-size="11" fill="#191919" font-weight="400" text-anchor="start" xml:space="preserve">zstd / snappy over the page,</text>
+<text x="506" y="181" font-size="11" fill="#191919" font-weight="400" text-anchor="start" xml:space="preserve">before anything else</text>
+<line x1="698" y1="157.0" x2="724" y2="157.0" stroke="#666666" stroke-width="1.5" marker-end="url(#arr)"/>
+<rect x="728" y="128" width="160" height="58" rx="6" fill="#fcebdc" stroke="#d9701c" stroke-width="1.2"/>
+<text x="740" y="150" font-size="12.5" fill="#d9701c" font-weight="700" text-anchor="start" xml:space="preserve">Decode every value</text>
+<text x="740" y="167" font-size="11" fill="#191919" font-weight="400" text-anchor="start" xml:space="preserve">page → plain values</text>
+<line x1="892" y1="157.0" x2="918" y2="157.0" stroke="#666666" stroke-width="1.5" marker-end="url(#arr)"/>
+<rect x="922" y="128" width="130" height="58" rx="6" fill="#ecece8" stroke="#7a7a74" stroke-width="1.2"/>
+<text x="934" y="150" font-size="12.5" fill="#191919" font-weight="700" text-anchor="start" xml:space="preserve">Arrow array</text>
+<text x="934" y="167" font-size="11" fill="#191919" font-weight="400" text-anchor="start" xml:space="preserve">decoded</text>
+<line x1="1056" y1="157.0" x2="1082" y2="157.0" stroke="#666666" stroke-width="1.5" marker-end="url(#arr)"/>
+<rect x="1086" y="128" width="250" height="58" rx="6" fill="#ecece8" stroke="#7a7a74" stroke-width="1.2"/>
+<text x="1098" y="150" font-size="12.5" fill="#191919" font-weight="700" text-anchor="start" xml:space="preserve">Filter, aggregate</text>
+<text x="1098" y="167" font-size="11" fill="#191919" font-weight="400" text-anchor="start" xml:space="preserve">on decoded values only;</text>
+<text x="1098" y="181" font-size="11" fill="#191919" font-weight="400" text-anchor="start" xml:space="preserve">pruning by stats / page index / bloom</text>
+<rect x="210" y="200" width="1130" height="34" rx="6" fill="#fcebdc" stroke="#d9701c" stroke-width="1"/>
+<text x="224" y="222" font-size="11.5" fill="#d9701c" font-weight="700" text-anchor="start" xml:space="preserve">Time-series-grade compression only by hiding FiloDB BinaryVector blobs in BYTE_ARRAY cells (the superseded Parquet design): opaque to every engine without FiloDB's decoders.</text>
+<line x1="50" y1="256" x2="1390" y2="256" stroke="#d6d6d1" stroke-width="1" stroke-dasharray="4,4"/>
+<text x="50" y="290" font-size="15" fill="#1f9a74" font-weight="700" text-anchor="start" xml:space="preserve">Vortex</text>
+<text x="50" y="307" font-size="11" fill="#666666" font-weight="400" text-anchor="start" xml:space="preserve">segment = cascade of</text>
+<text x="50" y="321" font-size="11" fill="#666666" font-weight="400" text-anchor="start" xml:space="preserve">lightweight encodings</text>
+<rect x="210" y="272" width="250" height="58" rx="6" fill="#dff3ec" stroke="#1f9a74" stroke-width="1.2"/>
+<text x="222" y="294" font-size="12.5" fill="#1f9a74" font-weight="700" text-anchor="start" xml:space="preserve">Segment in a row block</text>
+<text x="222" y="311" font-size="11" fill="#191919" font-weight="400" text-anchor="start" xml:space="preserve">e.g. ALP → FoR → bit-pack; dict + FSST;</text>
+<text x="222" y="325" font-size="11" fill="#191919" font-weight="400" text-anchor="start" xml:space="preserve">run-end; all built in, self-describing</text>
+<line x1="464" y1="301.0" x2="490" y2="301.0" stroke="#666666" stroke-width="1.5" marker-end="url(#arr)"/>
+<rect x="494" y="272" width="200" height="58" rx="6" fill="#dff3ec" stroke="#1f9a74" stroke-width="1.2"/>
+<text x="506" y="294" font-size="12.5" fill="#1f9a74" font-weight="700" text-anchor="start" xml:space="preserve">Prune</text>
+<text x="506" y="311" font-size="11" fill="#191919" font-weight="400" text-anchor="start" xml:space="preserve">zone maps, sorted run ends;</text>
+<text x="506" y="325" font-size="11" fill="#191919" font-weight="400" text-anchor="start" xml:space="preserve">no decompression</text>
+<line x1="698" y1="301.0" x2="724" y2="301.0" stroke="#666666" stroke-width="1.5" marker-end="url(#arr)"/>
+<rect x="728" y="272" width="200" height="58" rx="6" fill="#dff3ec" stroke="#1f9a74" stroke-width="1.2"/>
+<text x="740" y="294" font-size="12.5" fill="#1f9a74" font-weight="700" text-anchor="start" xml:space="preserve">SIMD on encoded data</text>
+<text x="740" y="311" font-size="11" fill="#191919" font-weight="400" text-anchor="start" xml:space="preserve">filters + aggregates on bit-packed,</text>
+<text x="740" y="325" font-size="11" fill="#191919" font-weight="400" text-anchor="start" xml:space="preserve">dict, run-end arrays</text>
+<line x1="932" y1="301.0" x2="958" y2="301.0" stroke="#666666" stroke-width="1.5" marker-end="url(#arr)"/>
+<rect x="962" y="272" width="140" height="58" rx="6" fill="#dff3ec" stroke="#1f9a74" stroke-width="1.2"/>
+<text x="974" y="294" font-size="12.5" fill="#1f9a74" font-weight="700" text-anchor="start" xml:space="preserve">Decode survivors</text>
+<text x="974" y="311" font-size="11" fill="#191919" font-weight="400" text-anchor="start" xml:space="preserve">only matched rows</text>
+<line x1="1106" y1="301.0" x2="1132" y2="301.0" stroke="#666666" stroke-width="1.5" marker-end="url(#arr)"/>
+<rect x="1136" y="272" width="220" height="58" rx="6" fill="#e3eefb" stroke="#257de0" stroke-width="1.2"/>
+<text x="1148" y="294" font-size="12.5" fill="#257de0" font-weight="700" text-anchor="start" xml:space="preserve">Arrow, zero-copy</text>
+<text x="1148" y="311" font-size="11" fill="#191919" font-weight="400" text-anchor="start" xml:space="preserve">→ DataFusion, Arrow Flight,</text>
+<text x="1148" y="325" font-size="11" fill="#191919" font-weight="400" text-anchor="start" xml:space="preserve">FiloDB leaf (§13.4)</text>
+<rect x="210" y="344" width="1130" height="52" rx="6" fill="#efe6fb" stroke="#8a4fd8" stroke-width="1"/>
+<text x="224" y="364" font-size="11.5" fill="#8a4fd8" font-weight="700" text-anchor="start" xml:space="preserve">Custom encodings plug into the same cascade, per column and row block, for new days only: histograms (§11), later delta-delta or XOR.</text>
+<text x="224" y="382" font-size="11.5" fill="#191919" font-weight="400" text-anchor="start" xml:space="preserve">The rest of the file stays standard, so outside readers need FiloDB's plugin only for the columns that use one (V-O8).</text>
+<rect x="28" y="436" width="690" height="700" rx="8" fill="#ffffff" stroke="#d6d6d1" stroke-width="1"/>
+<rect x="42" y="449" width="22" height="22" rx="11" fill="#191919" stroke="none" stroke-width="1"/>
+<text x="53" y="465" font-size="12" fill="#ffffff" font-weight="700" text-anchor="middle" xml:space="preserve">2</text>
+<text x="72" y="465" font-size="15" fill="#191919" font-weight="700" text-anchor="start" xml:space="preserve">The case for Vortex</text>
+<rect x="46" y="486" width="654" height="94" rx="6" fill="#dff3ec" stroke="#1f9a74" stroke-width="1"/>
+<rect x="46" y="486" width="6" height="94" rx="3" fill="#1f9a74" stroke="none" stroke-width="1"/>
+<text x="64" y="512" font-size="13.5" fill="#1f9a74" font-weight="700" text-anchor="start" xml:space="preserve">1 · Standard encodings, readable outside FiloDB</text>
+<text x="64" y="538" font-size="12" fill="#191919" font-weight="400" text-anchor="start" xml:space="preserve">ALP, FastLanes, FSST, dict, run-end: close to FiloDB's compression with nothing custom.</text>
+<text x="64" y="558" font-size="12" fill="#191919" font-weight="400" text-anchor="start" xml:space="preserve">DataFusion, DuckDB, Spark, Polars and Python read the files as they are (§17).</text>
+<rect x="46" y="590" width="654" height="94" rx="6" fill="#efe6fb" stroke="#8a4fd8" stroke-width="1"/>
+<rect x="46" y="590" width="6" height="94" rx="3" fill="#8a4fd8" stroke="none" stroke-width="1"/>
+<text x="64" y="616" font-size="13.5" fill="#8a4fd8" font-weight="700" text-anchor="start" xml:space="preserve">2 · Custom encodings where they pay off</text>
+<text x="64" y="642" font-size="12" fill="#191919" font-weight="400" text-anchor="start" xml:space="preserve">Encodings are pluggable and nest in the built-in cascade; Parquet's are fixed by its spec.</text>
+<text x="64" y="662" font-size="12" fill="#191919" font-weight="400" text-anchor="start" xml:space="preserve">Histograms, delta-delta or XOR added for new days only (§11, §18).</text>
+<rect x="46" y="694" width="654" height="94" rx="6" fill="#e3eefb" stroke="#257de0" stroke-width="1"/>
+<rect x="46" y="694" width="6" height="94" rx="3" fill="#257de0" stroke="none" stroke-width="1"/>
+<text x="64" y="720" font-size="13.5" fill="#257de0" font-weight="700" text-anchor="start" xml:space="preserve">3 · Arrow, Flight and DataFusion native</text>
+<text x="64" y="746" font-size="12" fill="#191919" font-weight="400" text-anchor="start" xml:space="preserve">Zero-copy to Arrow and a DataFusion integration, matching FiloDB's direction:</text>
+<text x="64" y="766" font-size="12" fill="#191919" font-weight="400" text-anchor="start" xml:space="preserve">Flight dispatch, Arrow range vectors, DataFusion execution.</text>
+<rect x="46" y="798" width="654" height="94" rx="6" fill="#dff3ec" stroke="#1f9a74" stroke-width="1"/>
+<rect x="46" y="798" width="6" height="94" rx="3" fill="#1f9a74" stroke="none" stroke-width="1"/>
+<text x="64" y="824" font-size="13.5" fill="#1f9a74" font-weight="700" text-anchor="start" xml:space="preserve">4 · Pushdown on compressed data, with SIMD</text>
+<text x="64" y="850" font-size="12" fill="#191919" font-weight="400" text-anchor="start" xml:space="preserve">Filters and aggregates run on encoded arrays with SIMD kernels (FastLanes, ALP, dict</text>
+<text x="64" y="870" font-size="12" fill="#191919" font-weight="400" text-anchor="start" xml:space="preserve">codes, run ends); only surviving rows are decoded, never the whole data set.</text>
+<rect x="46" y="902" width="654" height="94" rx="6" fill="#e3eefb" stroke="#257de0" stroke-width="1"/>
+<rect x="46" y="902" width="6" height="94" rx="3" fill="#257de0" stroke="none" stroke-width="1"/>
+<text x="64" y="928" font-size="13.5" fill="#257de0" font-weight="700" text-anchor="start" xml:space="preserve">5 · Alignment with Prometheus.rs</text>
+<text x="64" y="954" font-size="12" fill="#191919" font-weight="400" text-anchor="start" xml:space="preserve">Prometheus.rs is moving toward Vortex: shared format and encodings let FiloDB</text>
+<text x="64" y="974" font-size="12" fill="#191919" font-weight="400" text-anchor="start" xml:space="preserve">reuse its encodings, readers and operators with less integration effort.</text>
+<rect x="46" y="1006" width="654" height="94" rx="6" fill="#fcebdc" stroke="#d9701c" stroke-width="1"/>
+<rect x="46" y="1006" width="6" height="94" rx="3" fill="#d9701c" stroke="none" stroke-width="1"/>
+<text x="64" y="1032" font-size="13.5" fill="#d9701c" font-weight="700" text-anchor="start" xml:space="preserve">6 · Faster</text>
+<text x="64" y="1058" font-size="12" fill="#191919" font-weight="400" text-anchor="start" xml:space="preserve">Project benchmarks vs modern Parquet: ~100× random access, 10–20× scans, ~5× writes,</text>
+<text x="64" y="1078" font-size="12" fill="#191919" font-weight="400" text-anchor="start" xml:space="preserve">similar compression. Leaves do random slice reads. V-S2 and V-S4 confirm on our data.</text>
+<rect x="738" y="436" width="674" height="700" rx="8" fill="#ffffff" stroke="#d6d6d1" stroke-width="1"/>
+<rect x="752" y="449" width="22" height="22" rx="11" fill="#191919" stroke="none" stroke-width="1"/>
+<text x="763" y="465" font-size="12" fill="#ffffff" font-weight="700" text-anchor="middle" xml:space="preserve">3</text>
+<text x="782" y="465" font-size="15" fill="#191919" font-weight="700" text-anchor="start" xml:space="preserve">Trade-offs and mitigations</text>
+<rect x="756" y="486" width="638" height="98" rx="6" fill="#f6f6f4" stroke="#d6d6d1" stroke-width="1"/>
+<rect x="756" y="486" width="6" height="98" rx="3" fill="#d9701c" stroke="none" stroke-width="1"/>
+<text x="774" y="512" font-size="13" fill="#191919" font-weight="700" text-anchor="start" xml:space="preserve">Java support is behind, so JNI until the query path is in Rust</text>
+<text x="774" y="536" font-size="12" fill="#666666" font-weight="400" text-anchor="start" xml:space="preserve">Writer and reader are in Rust (V-D8); the JVM sees a narrow JNI API and FiloDB vector</text>
+<text x="774" y="554" font-size="12" fill="#666666" font-weight="400" text-anchor="start" xml:space="preserve">formats. Bridge rules, native-memory budgets and fault-injection tests (V-R5); FiloDB</text>
+<text x="774" y="572" font-size="12" fill="#666666" font-weight="400" text-anchor="start" xml:space="preserve">already ships Rust over JNI. The bridge shrinks as execution moves to Rust / DataFusion.</text>
+<rect x="756" y="598" width="638" height="116" rx="6" fill="#f6f6f4" stroke="#d6d6d1" stroke-width="1"/>
+<rect x="756" y="598" width="6" height="116" rx="3" fill="#d9701c" stroke="none" stroke-width="1"/>
+<text x="774" y="624" font-size="13" fill="#191919" font-weight="700" text-anchor="start" xml:space="preserve">Younger project, narrower ecosystem</text>
+<text x="774" y="648" font-size="12" fill="#666666" font-weight="400" text-anchor="start" xml:space="preserve">Iceberg support "coming soon"; library APIs change between versions (format stable</text>
+<text x="774" y="666" font-size="12" fill="#666666" font-weight="400" text-anchor="start" xml:space="preserve">from 0.36.0); bloom filters not documented yet. Pin versions and record them per file</text>
+<text x="774" y="684" font-size="12" fill="#666666" font-weight="400" text-anchor="start" xml:space="preserve">(V-D11, V-R2); stock readers + FiloDB manifests for discovery (V-O15); bloom filters are</text>
+<text x="774" y="702" font-size="12" fill="#666666" font-weight="400" text-anchor="start" xml:space="preserve">planned for Vortex and can be added when ready (V-O5).</text>
+<rect x="756" y="728" width="638" height="80" rx="6" fill="#f6f6f4" stroke="#d6d6d1" stroke-width="1"/>
+<rect x="756" y="728" width="6" height="80" rx="3" fill="#d9701c" stroke="none" stroke-width="1"/>
+<text x="774" y="754" font-size="13" fill="#191919" font-weight="700" text-anchor="start" xml:space="preserve">Custom encodings cost interop</text>
+<text x="774" y="778" font-size="12" fill="#666666" font-weight="400" text-anchor="start" xml:space="preserve">A file that uses one (e.g. histograms) needs FiloDB's plugin in outside readers. Use them</text>
+<text x="774" y="796" font-size="12" fill="#666666" font-weight="400" text-anchor="start" xml:space="preserve">only where they pay off; canonical built-in layout or a shipped plugin (V-O8).</text>
+<rect x="756" y="822" width="638" height="80" rx="6" fill="#f6f6f4" stroke="#d6d6d1" stroke-width="1"/>
+<rect x="756" y="822" width="6" height="80" rx="3" fill="#d9701c" stroke="none" stroke-width="1"/>
+<text x="774" y="848" font-size="13" fill="#191919" font-weight="700" text-anchor="start" xml:space="preserve">Less operational familiarity</text>
+<text x="774" y="872" font-size="12" fill="#666666" font-weight="400" text-anchor="start" xml:space="preserve">Fewer engineers and tools know Vortex than Parquet. vx CLI, the shared reader library,</text>
+<text x="774" y="890" font-size="12" fill="#666666" font-weight="400" text-anchor="start" xml:space="preserve">and DuckDB / Python readers for ad-hoc checks (§17).</text>
+</svg>
